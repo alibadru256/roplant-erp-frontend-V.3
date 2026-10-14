@@ -64,13 +64,22 @@ function setTokens(token, refreshToken) {
 }
 
 let refreshInFlight = null;
-async function apiRequest(path, { method = 'GET', body, auth = true, retry = true } = {}) {
+// Extra options (all optional, used only by the product list and product photos):
+//   ifNoneMatch  — send the ETag of the data the caller currently holds; a 304 comes back as
+//                  { notModified: true } and the caller keeps what it has.
+//   withEtag     — return { data, etag } so the caller can remember the ETag ONLY once it has
+//                  actually applied that data.
+//   asBlob       — return the response body as a Blob (product photos).
+async function apiRequest(path, { method = 'GET', body, auth = true, retry = true, ifNoneMatch, withEtag, asBlob } = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (auth) { const t = getToken(); if (t) headers.Authorization = `Bearer ${t}`; }
+  if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
 
   let res;
   try {
-    res = await fetch(`${API_BASE}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
+    // cache: 'no-store' for conditional calls — the app does its own ETag handling, so the browser
+    // must not also answer from (or silently revalidate) its own cache.
+    res = await fetch(`${API_BASE}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, ...(withEtag ? { cache: 'no-store' } : {}) });
   } catch (networkErr) {
     throw new Error('Cannot reach the backend API. Is it running, and is API_BASE correct? (See the note in the API client.)');
   }
@@ -86,8 +95,11 @@ async function apiRequest(path, { method = 'GET', body, auth = true, retry = tru
         .finally(() => { refreshInFlight = null; });
     }
     const refreshed = await refreshInFlight;
-    if (refreshed) return apiRequest(path, { method, body, auth, retry: false });
+    if (refreshed) return apiRequest(path, { method, body, auth, retry: false, ifNoneMatch, withEtag, asBlob });
   }
+
+  if (res.status === 304) return { notModified: true };
+  if (asBlob && res.ok) return res.blob();
 
   let data = null;
   try { data = await res.json(); } catch { /* empty body, e.g. 204 */ }
@@ -100,7 +112,7 @@ async function apiRequest(path, { method = 'GET', body, auth = true, retry = tru
     if (data?.current) err.current = data.current;
     throw err;
   }
-  return data;
+  return withEtag ? { data, etag: res.headers.get('ETag') } : data;
 }
 
 // A 409 here means the record's updated_at moved since the form was loaded — usually because
@@ -213,6 +225,9 @@ function productFromApi(row) {
     costPrice: Number(row.cost_price), sellPrice: Number(row.sell_price), stockQty: row.stock_qty,
     reorderLevel: row.reorder_level, maxStock: row.max_stock, primarySupplierId: row.primary_supplier_id,
     rack: row.rack || '', shelfBin: row.shelf_bin || '', location: row.rack || '', image: row.image || '', active: row.active,
+    // Uploaded photos are no longer inside the product list: this says one exists and which version
+    // to fetch (see loadProductPhoto). `image` above is only ever a pasted URL now.
+    hasInlineImage: !!row.has_inline_image, imageVersion: row.image_v || '',
     updatedAt: row.updated_at, createdAt: row.created_at,
     // Per-location stock. stockQty above is the TOTAL on hand (warehouse + shop + unallocated);
     // the POS sells shopQty only; inTransitQty is goods dispatched but not yet received.
@@ -248,6 +263,9 @@ const api = {
   dashboard: () => apiRequest('/dashboard'),
 
   listProducts: (params = {}) => apiRequest(`/products?${new URLSearchParams(params)}`),
+  // Conditional version used by the background refresh: resolves { notModified: true } or { data, etag }.
+  listProductsIfChanged: (params = {}, etag) => apiRequest(`/products?${new URLSearchParams(params)}`, { ifNoneMatch: etag || undefined, withEtag: true }),
+  getProductPhoto: (id, version) => apiRequest(`/products/${id}/image?v=${encodeURIComponent(version || '')}`, { asBlob: true }),
   createProduct: (product) => apiRequest('/products', { method: 'POST', body: product }),
   updateProduct: (id, product) => apiRequest(`/products/${id}`, { method: 'PUT', body: product }),
   adjustStock: (id, body) => apiRequest(`/products/${id}/adjust`, { method: 'POST', body }),
@@ -602,27 +620,84 @@ function downloadPdf(filename, pdfDataProps) {
   URL.revokeObjectURL(url);
 }
 
+/* ---- Product photos -----------------------------------------------------------------------
+ * Uploaded photos are NOT part of the product list any more (they were ~99% of its bytes and were
+ * re-downloaded on every refresh). Each photo is fetched once from /products/:id/image?v=<version>
+ * — with the normal login token — and kept (a) in memory for this session and (b) in the browser's
+ * Cache Storage, keyed by that versioned URL. Editing a product changes its version, so a replaced
+ * photo is fetched again and the old copy is discarded; stock/price refreshes never touch photos.
+ * Thumbnails only load once they scroll into view, and at most 6 load at a time. */
+const productPhotoMemory = new Map();   // versioned path -> Promise<objectURL | null>
+let photoSlotsInUse = 0; const photoQueue = [];
+const withPhotoSlot = (task) => new Promise((resolve) => {
+  const run = () => { photoSlotsInUse += 1; task().then(resolve, () => resolve(null)).finally(() => { photoSlotsInUse -= 1; photoQueue.shift()?.(); }); };
+  if (photoSlotsInUse < 6) run(); else photoQueue.push(run);
+});
+function loadProductPhoto(id, version) {
+  const key = `/products/${id}/image?v=${encodeURIComponent(version || '')}`;
+  if (productPhotoMemory.has(key)) return productPhotoMemory.get(key);
+  const promise = withPhotoSlot(async () => {
+    let cache = null;
+    try { if (typeof caches !== 'undefined') cache = await caches.open('roplant-product-photos-v1'); } catch { cache = null; }
+    let blob = null;
+    try { const hit = cache && await cache.match(`${API_BASE}${key}`); if (hit) blob = await hit.blob(); } catch { blob = null; }
+    if (!blob) {
+      blob = await api.getProductPhoto(id, version);
+      try {
+        if (cache) {
+          await cache.put(`${API_BASE}${key}`, new Response(blob, { headers: { 'Content-Type': blob.type || 'image/jpeg' } }));
+          // drop older versions of this same product's photo
+          for (const req of await cache.keys()) { if (req.url.includes(`/products/${id}/image?`) && !req.url.endsWith(key)) await cache.delete(req); }
+        }
+      } catch { /* storage full/blocked: the in-memory copy still works */ }
+    }
+    return URL.createObjectURL(blob);
+  }).then((url) => { if (!url) productPhotoMemory.delete(key); return url; });
+  productPhotoMemory.set(key, promise);
+  return promise;
+}
+
 function ProductThumb({ t, product, size = 36, rounded = 'rounded-md' }) {
   const [photoFailed, setPhotoFailed] = useState(false);
   const [iconFailed, setIconFailed] = useState(false);
+  const holderRef = useRef(null);
+  const [visible, setVisible] = useState(typeof IntersectionObserver === 'undefined');
+  const [loadedPhoto, setLoadedPhoto] = useState(null);
 
-  const showRealPhoto = product?.image && !photoFailed;
+  // A photo that still has to be fetched: the product has an uploaded one, and the form isn't
+  // currently showing a freshly chosen/pasted/cleared one.
+  const needsFetch = !!(product?.id && product?.hasInlineImage && !product?.imageChanged && !product?.image);
+  useEffect(() => {
+    if (visible || !holderRef.current) return undefined;
+    const io = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) { setVisible(true); io.disconnect(); } }, { rootMargin: '200px' });
+    io.observe(holderRef.current);
+    return () => io.disconnect();
+  }, [visible]);
+  useEffect(() => {
+    let alive = true;
+    setLoadedPhoto(null); setPhotoFailed(false);
+    if (needsFetch && visible) loadProductPhoto(product.id, product.imageVersion).then((u) => { if (alive) setLoadedPhoto(u); });
+    return () => { alive = false; };
+  }, [needsFetch, visible, product?.id, product?.imageVersion]);
+
+  const photoSrc = product?.image || loadedPhoto;
+  const showRealPhoto = photoSrc && !photoFailed;
   const showCategoryIcon = !showRealPhoto && product?.category && !iconFailed;
 
   if (showRealPhoto) {
     return (
-      <img src={product.image} alt={product.name} onError={() => setPhotoFailed(true)}
+      <img ref={holderRef} src={photoSrc} alt={product.name} onError={() => setPhotoFailed(true)}
         className={`${rounded} object-cover shrink-0`} style={{ width: size, height: size, background: t.surfaceAlt }} />
     );
   }
   if (showCategoryIcon) {
     return (
-      <img src={categoryIconDataUri(product.category)} alt={product.name} onError={() => setIconFailed(true)}
+      <img ref={holderRef} src={categoryIconDataUri(product.category)} alt={product.name} onError={() => setIconFailed(true)}
         className={`${rounded} object-cover shrink-0`} style={{ width: size, height: size, background: t.surfaceAlt }} />
     );
   }
   return (
-    <div className={`${rounded} flex items-center justify-center shrink-0`} style={{ width: size, height: size, background: t.surfaceAlt }}>
+    <div ref={holderRef} className={`${rounded} flex items-center justify-center shrink-0`} style={{ width: size, height: size, background: t.surfaceAlt }}>
       <Package size={Math.round(size * 0.45)} style={{ color: t.textFaint }} />
     </div>
   );
@@ -973,16 +1048,35 @@ export default function App() {
   }, [currentUser]);
 
   const [productsLoading, setProductsLoading] = useState(true);
-  const refetchProducts = () => {
-    setProductsLoading(true);
-    return api.listProducts({ pageSize: 200 })
-      .then((data) => setProducts(data.products.map(productFromApi)))
-      .catch((err) => notify(err.message, 'error'))
-      .finally(() => setProductsLoading(false));
+  // Conditional refresh. The server answers "304 Not Modified" (no body) when nothing in the product
+  // list has changed since the ETag we hold. Two safety rules:
+  //  1. the ETag is remembered ONLY when its data was actually applied to the screen, so we can never
+  //     hold an ETag for data we threw away (that would make a later 304 leave the screen stale);
+  //  2. responses are applied in the order the requests were STARTED: a response is ignored only if a
+  //     LATER request has already been applied, so a slow, older request can't overwrite newer stock
+  //     numbers — but a response is never thrown away just because another request is also running.
+  const productsEtagRef = useRef(null);
+  const productsSeqRef = useRef(0);
+  const productsAppliedSeqRef = useRef(0);
+  const refetchProducts = (opts) => {
+    const background = opts?.background === true;
+    const full = opts?.full === true;
+    const seq = ++productsSeqRef.current;
+    if (!background) setProductsLoading(true);
+    return api.listProductsIfChanged({ pageSize: 200 }, full ? null : productsEtagRef.current)
+      .then((res) => {
+        if (seq < productsAppliedSeqRef.current) return;  // a later request was already applied
+        if (res.notModified) return;                       // nothing changed: keep what is on screen
+        productsAppliedSeqRef.current = seq;
+        setProducts(res.data.products.map(productFromApi));
+        productsEtagRef.current = res.etag || null;
+      })
+      .catch((err) => { if (!background) notify(err.message, 'error'); })
+      .finally(() => { if (!background) setProductsLoading(false); });
   };
   useEffect(() => {
     if (!currentUser) return;
-    refetchProducts();
+    refetchProducts({ full: true });
   }, [currentUser]);
 
   const refetchSales = () => api.listSales({ pageSize: 200 }).then((data) => setSales(data.sales.map(saleFromApi))).catch((err) => notify(err.message, 'error'));
@@ -1026,13 +1120,46 @@ export default function App() {
    * poll fastest since that's the actual overselling risk; the rest refresh on focus only,
    * which is enough for data that isn't checked unit-by-unit before an action.
    */
+  // TRANSFER FIX: this used to poll the FULL product list (incl. product photos) every 20 seconds
+  // for as long as the tab was open — even hidden, overnight, or on screens that don't show stock.
+  // Every poll is a database read that Neon counts as network transfer. Now it only polls while
+  // the tab is VISIBLE and the user is on a stock-related screen, every 60s, never overlaps itself,
+  // and refreshes immediately when you come back to the tab or open a stock screen. Overselling is
+  // still impossible regardless of polling: the server re-checks shop stock on every sale.
+  const STOCK_POLL_MODULES = ['pos', 'inventory', 'locations', 'icc', 'returns', 'purchasing'];
+  const activeModuleRef = useRef(activeModule);
+  activeModuleRef.current = activeModule;
+  const lastProductsFetchRef = useRef(0);
+  const productsInFlightRef = useRef(false);
+  const refreshProductsThrottled = (minGapMs) => {
+    if (productsInFlightRef.current) return;
+    if (Date.now() - lastProductsFetchRef.current < minGapMs) return;
+    productsInFlightRef.current = true;
+    lastProductsFetchRef.current = Date.now();
+    Promise.resolve(refetchProducts({ background: true })).finally(() => { productsInFlightRef.current = false; });
+  };
   useEffect(() => {
     if (!currentUser) return;
-    const onFocus = () => { refetchProducts(); refetchSales(); refetchCustomers(); refetchSuppliers(); refetchPurchaseOrders(); refetchMovements(); };
+    lastProductsFetchRef.current = Date.now(); // the initial load above just fetched them
+    let lastFocusRefresh = 0;
+    const onFocus = () => {
+      if (Date.now() - lastFocusRefresh < 30000) return; // alt-tabbing quickly must not re-download everything each time
+      lastFocusRefresh = Date.now();
+      refreshProductsThrottled(0); refetchSales(); refetchCustomers(); refetchSuppliers(); refetchPurchaseOrders(); refetchMovements();
+    };
     window.addEventListener('focus', onFocus);
-    const stockPoll = setInterval(refetchProducts, 20000);
+    const stockPoll = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (!STOCK_POLL_MODULES.includes(activeModuleRef.current)) return;
+      refreshProductsThrottled(55000);
+    }, 60000);
     return () => { window.removeEventListener('focus', onFocus); clearInterval(stockPoll); };
   }, [currentUser]);
+
+  // Opening a stock screen after being elsewhere for a while shows fresh numbers right away.
+  useEffect(() => {
+    if (currentUser && STOCK_POLL_MODULES.includes(activeModule)) refreshProductsThrottled(30000);
+  }, [activeModule]); // eslint-disable-line
 
   useEffect(() => {
     if (role && !permissions[role]?.includes(activeModule)) setActiveModule('dashboard');
@@ -1622,6 +1749,9 @@ function ProductModal({ t, initial, onClose, onSave, isNew, products }) {
     name: '', category: '', brand: '', compatibility: '', costPrice: 0, sellPrice: 0, stockQty: 0, reorderLevel: 5, maxStock: 30, location: LOCATIONS[0], partNumber: '', image: '',
   });
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
+  // Any change to the photo (upload, pasted URL, Clear) is flagged, so the server knows the photo is meant to change.
+  // Leaving the photo alone sends no such flag and the stored photo is kept exactly as it is.
+  const setImage = (v) => setForm(f => ({ ...f, image: v, imageChanged: true }));
 
   // Free-text Category/Brand (so a new one can always be typed) that still suggests every
   // value already used across real inventory, like an autocomplete — combined with the
@@ -1645,13 +1775,13 @@ function ProductModal({ t, initial, onClose, onSave, isNew, products }) {
                 const file = e.target.files?.[0];
                 if (!file) return;
                 const reader = new FileReader();
-                reader.onload = () => set('image', reader.result);
+                reader.onload = () => setImage(reader.result);
                 reader.readAsDataURL(file);
               }} />
             </label>
-            {form.image && <button type="button" onClick={() => set('image', '')} className="text-xs underline" style={{ color: t.textFaint }}>Clear</button>}
+            {(form.image || (form.hasInlineImage && !form.imageChanged)) && <button type="button" onClick={() => setImage('')} className="text-xs underline" style={{ color: t.textFaint }}>Clear</button>}
           </div>
-          <TInput t={t} value={form.image} onChange={e => set('image', e.target.value)} placeholder="…or paste an image URL" />
+          <TInput t={t} value={form.image} onChange={e => setImage(e.target.value)} placeholder="…or paste an image URL" />
           <p className="text-xs" style={{ color: t.textFaint }}>No photo needed — products without one get an automatic category icon instead.</p>
         </div>
       </div>
