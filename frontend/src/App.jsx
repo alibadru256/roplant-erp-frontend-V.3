@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useContext, createContext } from 'react';
 import {
   LayoutDashboard, Package, ShoppingCart, Truck, Users, Building2, RotateCcw,
   BarChart3, ShieldCheck, Settings as SettingsIcon, Search, Sun, Moon, Bell,
@@ -70,8 +70,9 @@ let refreshInFlight = null;
 //   withEtag     — return { data, etag } so the caller can remember the ETag ONLY once it has
 //                  actually applied that data.
 //   asBlob       — return the response body as a Blob (product photos).
-async function apiRequest(path, { method = 'GET', body, auth = true, retry = true, ifNoneMatch, withEtag, asBlob } = {}) {
+async function apiRequest(path, { method = 'GET', body, auth = true, retry = true, ifNoneMatch, withEtag, asBlob, idempotencyKey } = {}) {
   const headers = { 'Content-Type': 'application/json' };
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey; // double-tap / retry protection (server replays the first result)
   if (auth) { const t = getToken(); if (t) headers.Authorization = `Bearer ${t}`; }
   if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
 
@@ -95,7 +96,7 @@ async function apiRequest(path, { method = 'GET', body, auth = true, retry = tru
         .finally(() => { refreshInFlight = null; });
     }
     const refreshed = await refreshInFlight;
-    if (refreshed) return apiRequest(path, { method, body, auth, retry: false, ifNoneMatch, withEtag, asBlob });
+    if (refreshed) return apiRequest(path, { method, body, auth, retry: false, ifNoneMatch, withEtag, asBlob, idempotencyKey });
   }
 
   if (res.status === 304) return { notModified: true };
@@ -140,7 +141,7 @@ async function resolveConflictAndRetry(err, retryFn, attempt = 1) {
 function userFromApi(row) {
   return {
     id: row.id, name: row.name, email: row.email, role: row.role, status: row.status,
-    isOwner: row.is_owner, lastLogin: row.last_login_at ? row.last_login_at.replace('T', ' ').slice(0, 16) : 'Never',
+    isOwner: row.is_owner, canBackdate: !!row.can_backdate, lastLogin: row.last_login_at ? row.last_login_at.replace('T', ' ').slice(0, 16) : 'Never',
   };
 }
 
@@ -167,13 +168,13 @@ function returnFromApi(row) {
   return {
     id: row.id, refNo: row.ref_no, type: row.type, productId: row.product_id, productName: row.product_name,
     partyName: row.party_name, qty: row.qty, reason: row.reason, condition: row.condition,
-    date: (row.created_at || '').slice(0, 10), creditNoteNo: row.credit_note_no, debitNoteNo: row.debit_note_no,
+    ...dateInfo(row), creditNoteNo: row.credit_note_no, debitNoteNo: row.debit_note_no,
   };
 }
 
 function movementFromApi(row) {
   return {
-    id: row.id, date: (row.created_at || '').slice(0, 10), productId: row.product_id,
+    id: row.id, ...dateInfo(row), productId: row.product_id,
     productName: row.product_name, type: row.type, qtyChange: row.qty_change,
     balanceBefore: row.balance_before, balanceAfter: row.balance_after,
     reference: row.reference || '', reason: row.reason || '', userName: row.user_name,
@@ -204,17 +205,18 @@ function purchaseOrderFromApi(row) {
     id: row.id, poNo: row.po_no, supplierId: row.supplier_id, supplierName: row.supplier_name,
     status: row.status, total: Number(row.total), grnNo: row.grn_no,
     items: (row.items || []).map(i => ({ id: i.id, productId: i.productId, qtyOrdered: i.qtyOrdered, qtyReceived: i.qtyReceived, unitCost: Number(i.unitCost) })),
-    createdAt: row.created_at, receivedAt: row.received_at,
+    createdAt: row.created_at, receivedAt: row.received_at, ...dateInfo(row), receivedDate: row.received_date || '',
   };
 }
 
 function saleFromApi(row) {
   return {
-    id: row.id, invoiceNo: row.invoice_no, date: (row.created_at || '').slice(0, 10),
+    id: row.id, invoiceNo: row.invoice_no, ...dateInfo(row),
     customerId: row.customer_id, customerName: row.customer_name,
     items: (row.items || []).map(i => ({ productId: i.productId, sku: i.sku, name: i.name, qty: i.qty, price: Number(i.unitPrice), cost: Number(i.unitCost) })),
     subtotal: Number(row.subtotal), discount: Number(row.discount), tax: Number(row.tax), total: Number(row.total),
     paymentMethod: row.payment_method, status: row.status, servedBy: row.served_by, createdAt: row.created_at,
+    amountPaid: Number(row.amount_paid || 0),
   };
 }
 
@@ -268,13 +270,13 @@ const api = {
   getProductPhoto: (id, version) => apiRequest(`/products/${id}/image?v=${encodeURIComponent(version || '')}`, { asBlob: true }),
   createProduct: (product) => apiRequest('/products', { method: 'POST', body: product }),
   updateProduct: (id, product) => apiRequest(`/products/${id}`, { method: 'PUT', body: product }),
-  adjustStock: (id, body) => apiRequest(`/products/${id}/adjust`, { method: 'POST', body }),
+  adjustStock: (id, body, key) => apiRequest(`/products/${id}/adjust`, { method: 'POST', body, idempotencyKey: key }),
   listMovements: (params = {}) => apiRequest(`/products/movements/all?${new URLSearchParams(params)}`),
   getProductQr: (id) => apiRequest(`/barcode/${id}/qr`),
   setProductStatus: (id, active) => apiRequest(`/products/${id}/status`, { method: 'PUT', body: { active } }),
 
   listReturns: (params = {}) => apiRequest(`/returns?${new URLSearchParams(params)}`),
-  createReturn: (body) => apiRequest('/returns', { method: 'POST', body }),
+  createReturn: (body, key) => apiRequest('/returns', { method: 'POST', body, idempotencyKey: key }),
 
   listQuotations: (params = {}) => apiRequest(`/quotations?${new URLSearchParams(params)}`),
   createQuotation: (body) => apiRequest('/quotations', { method: 'POST', body }),
@@ -283,12 +285,14 @@ const api = {
   createUser: (body) => apiRequest('/users', { method: 'POST', body }),
   updateUser: (id, body) => apiRequest(`/users/${id}`, { method: 'PUT', body }),
   setUserStatus: (id, status) => apiRequest(`/users/${id}/status`, { method: 'PUT', body: { status } }),
+  setUserBackdate: (id, allowed) => apiRequest(`/users/${id}/backdate`, { method: 'PUT', body: { allowed } }),
+  setPeriodLock: (closedThrough) => apiRequest('/settings/period-lock', { method: 'PUT', body: { closedThrough } }),
 
   listAuditLog: (params = {}) => apiRequest(`/audit?${new URLSearchParams(params)}`),
   clearAuditLog: () => apiRequest('/audit', { method: 'DELETE' }),
 
   listSales: (params = {}) => apiRequest(`/sales?${new URLSearchParams(params)}`),
-  createSale: (sale) => apiRequest('/sales', { method: 'POST', body: sale }),
+  createSale: (sale, key) => apiRequest('/sales', { method: 'POST', body: sale, idempotencyKey: key }),
   correctSaleStatus: (id, status) => apiRequest(`/sales/${id}/status`, { method: 'PUT', body: { status } }),
 
   listCategories: () => apiRequest('/categories'),
@@ -298,10 +302,10 @@ const api = {
   allocateOpening: (allocations) => apiRequest('/inventory/allocate-opening', { method: 'POST', body: { allocations } }),
   listTransfers: (params = {}) => apiRequest(`/transfers?${new URLSearchParams(params)}`),
   getTransfer: (id) => apiRequest(`/transfers/${id}`),
-  createTransfer: (body) => apiRequest('/transfers', { method: 'POST', body }),
-  dispatchTransfer: (id) => apiRequest(`/transfers/${id}/dispatch`, { method: 'POST' }),
-  receiveTransfer: (id, lines) => apiRequest(`/transfers/${id}/receive`, { method: 'POST', body: { lines } }),
-  resolveTransfer: (id, note) => apiRequest(`/transfers/${id}/resolve`, { method: 'POST', body: { note } }),
+  createTransfer: (body, key) => apiRequest('/transfers', { method: 'POST', body, idempotencyKey: key }),
+  dispatchTransfer: (id, body, key) => apiRequest(`/transfers/${id}/dispatch`, { method: 'POST', body: body || {}, idempotencyKey: key }),
+  receiveTransfer: (id, lines, extra, key) => apiRequest(`/transfers/${id}/receive`, { method: 'POST', body: { lines, ...(extra || {}) }, idempotencyKey: key }),
+  resolveTransfer: (id, note, extra, key) => apiRequest(`/transfers/${id}/resolve`, { method: 'POST', body: { note, ...(extra || {}) }, idempotencyKey: key }),
   cancelTransfer: (id) => apiRequest(`/transfers/${id}/cancel`, { method: 'POST' }),
 
   getSettings: () => apiRequest('/settings'),
@@ -311,23 +315,43 @@ const api = {
   createCustomer: (customer) => apiRequest('/customers', { method: 'POST', body: customer }),
   updateCustomer: (id, customer) => apiRequest(`/customers/${id}`, { method: 'PUT', body: customer }),
   deleteCustomer: (id) => apiRequest(`/customers/${id}`, { method: 'DELETE' }),
-  payCustomer: (id, body) => apiRequest(`/customers/${id}/pay`, { method: 'POST', body }),
+  payCustomer: (id, body, key) => apiRequest(`/customers/${id}/pay`, { method: 'POST', body, idempotencyKey: key }),
+  resolveCustomer: (name, phone) => apiRequest('/customers/resolve', { method: 'POST', body: { name, phone } }),
+  setCustomerPhone: (id, phone) => apiRequest(`/customers/${id}/phone`, { method: 'PUT', body: { phone } }),
+  customerStatement: (id) => apiRequest(`/customers/${id}/statement`),
+  recordSalePayment: (saleId, body, key) => apiRequest(`/sales/${saleId}/payments`, { method: 'POST', body, idempotencyKey: key }),
+  lookupProducts: (q) => apiRequest(`/products/lookup?${new URLSearchParams({ q })}`),
+  listDuplicates: () => apiRequest('/duplicates'),
+  setProductStatusQuick: (id, active) => apiRequest(`/products/${id}/status`, { method: 'PUT', body: { active } }),
 
   listSuppliers: (params = {}) => apiRequest(`/suppliers?${new URLSearchParams(params)}`),
   createSupplier: (supplier) => apiRequest('/suppliers', { method: 'POST', body: supplier }),
   updateSupplier: (id, supplier) => apiRequest(`/suppliers/${id}`, { method: 'PUT', body: supplier }),
   deleteSupplier: (id) => apiRequest(`/suppliers/${id}`, { method: 'DELETE' }),
-  paySupplier: (id, body) => apiRequest(`/suppliers/${id}/pay`, { method: 'POST', body }),
+  resolveSupplier: (name) => apiRequest('/suppliers/resolve', { method: 'POST', body: { name } }),
+  paySupplier: (id, body, key) => apiRequest(`/suppliers/${id}/pay`, { method: 'POST', body, idempotencyKey: key }),
 
   listPurchaseOrders: (params = {}) => apiRequest(`/purchasing?${new URLSearchParams(params)}`),
-  createPurchaseOrder: (po) => apiRequest('/purchasing', { method: 'POST', body: po }),
-  receivePurchaseOrder: (id, body) => apiRequest(`/purchasing/${id}/receive`, { method: 'POST', body }),
+  createPurchaseOrder: (po, key) => apiRequest('/purchasing', { method: 'POST', body: po, idempotencyKey: key }),
+  receivePurchaseOrder: (id, body, key) => apiRequest(`/purchasing/${id}/receive`, { method: 'POST', body, idempotencyKey: key }),
 
   listBackups: () => apiRequest('/backups'),
   createBackup: (label) => apiRequest('/backups', { method: 'POST', body: label ? { label } : {} }),
   restoreBackup: (id) => apiRequest(`/backups/${id}/restore`, { method: 'POST', body: { confirm: 'RESTORE' } }),
   // Not a plain apiRequest — download needs the raw file with auth headers attached, since it's
   // not a plain link the browser can just navigate to (the API requires a Bearer token).
+  // Report -> branded PDF (company logo, table with header row on every page), opened/saved by the browser.
+  downloadReportPdf: async ({ title, subtitle, columns, rows, summary, filename }) => {
+    const token = getToken();
+    const res = await fetch(`${API_BASE}/reports/pdf`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ title, subtitle, columns, rows, summary }) });
+    if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || `PDF failed (${res.status})`); }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename || `${title}.pdf`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  },
   downloadBackup: async (id, filenameHint) => {
     const token = getToken();
     const res = await fetch(`${API_BASE}/backups/${id}/download`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
@@ -417,6 +441,59 @@ const NAV_ITEMS = [
 const fmt = (n) => new Intl.NumberFormat('en-UG', { maximumFractionDigits: 0 }).format(Math.round(n || 0));
 const money = (n, cur) => `${cur} ${fmt(n)}`;
 const todayStr = () => new Date().toISOString().slice(0, 10);
+// The business day in Kampala (UTC+3). The server is the authority; this is only used to limit the date picker.
+const bizToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Kampala' });
+const bizDayOf = (ts) => (ts ? new Date(ts).toLocaleDateString('en-CA', { timeZone: 'Africa/Kampala' }) : '');
+const dayAfter = (d) => { const x = new Date(`${d}T00:00:00Z`); x.setUTCDate(x.getUTCDate() + 1); return x.toISOString().slice(0, 10); };
+
+/* ---------- Backdated transactions: who may pick a date, the date picker, and double-submit keys ---------- */
+const TxnCtx = createContext({ canBackdate: false, closedThrough: null, refresh: () => {} });
+const newIdemKey = () => (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+// One key per submission attempt. Kept across failures/retries of the SAME attempt (the server replays the first
+// success and ignores a duplicate); call reset() after a success so the next entry gets a fresh key.
+function useIdem() {
+  const ref = useRef(null);
+  return { key: () => (ref.current = ref.current || newIdemKey()), reset: () => { ref.current = null; } };
+}
+// Sent only when an authorized user actually picked a past date; otherwise the server uses today.
+const txnBody = (ctx, date) => (ctx.canBackdate && date && date < bizToday() ? { transactionDate: date } : {});
+function TxnDateField({ t, value, onChange, label = 'Transaction date' }) {
+  const ctx = useContext(TxnCtx);
+  if (!ctx.canBackdate) return null;
+  const today = bizToday();
+  const min = ctx.closedThrough ? dayAfter(ctx.closedThrough) : undefined;
+  const backdated = !!value && value < today;
+  return (
+    <div className="flex flex-col gap-1">
+      <label className="text-xs font-medium" style={{ color: t.textMuted }}>{label}</label>
+      <div className="flex items-center gap-2 flex-wrap">
+        <input type="date" value={value || today} max={today} min={min}
+          onChange={e => onChange(e.target.value >= today ? '' : e.target.value)}
+          className="px-3 py-2 rounded-md text-sm outline-none" style={{ background: t.surfaceAlt, border: `1px solid ${backdated ? t.warning : t.border}`, color: t.text }} />
+        {backdated && <button type="button" className="text-xs underline" style={{ color: t.accent }} onClick={() => onChange('')}>Use today</button>}
+      </div>
+      {backdated
+        ? <div className="text-xs" style={{ color: t.warning }}>Backdated: will be recorded as {value} (entered today, {today}). This is saved in the audit trail.</div>
+        : <div className="text-xs" style={{ color: t.textFaint }}>Today. Pick an earlier day only to record something that really happened then.{ctx.closedThrough ? ` Periods up to ${ctx.closedThrough} are closed.` : ''}</div>}
+    </div>
+  );
+}
+// A date cell that also shows when a record was entered if it was backdated.
+function DateCell({ t, r }) {
+  return (
+    <span>
+      {r.date}
+      {r.backdated && <span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold align-middle" style={{ background: t.warningSoft || t.surfaceAlt, color: t.warning, border: `1px solid ${t.warning}` }} title={`Entered on ${r.recordedDate}`}>Backdated</span>}
+      {r.backdated && <div className="text-[10px]" style={{ color: t.textFaint }}>entered {r.recordedDate}</div>}
+    </span>
+  );
+}
+// Shared by the mappers below: the business date comes from transaction_date, the recording time from created_at.
+const dateInfo = (row) => {
+  const date = (row.transaction_date || row.created_at || '').slice(0, 10);
+  const recordedDate = bizDayOf(row.created_at);
+  return { date, recordedAt: row.created_at, recordedDate, backdated: !!row.transaction_date && !!recordedDate && date < recordedDate };
+};
 const nowStr = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
 
 function computeNotifications(products, customers, purchaseOrders) {
@@ -523,6 +600,22 @@ function downloadCSV(filename, rows) {
   const a = document.createElement('a');
   a.href = url; a.download = filename; a.click();
   URL.revokeObjectURL(url);
+}
+
+// Exports any on-screen table as a branded PDF (company logo + name, table, totals) made by the server.
+const NUMERIC_CELL = /^[-+()\d,.\s%]*$/;
+function exportTablePdf({ title, subtitle, head, rows, footer, filename }, notify) {
+  const columns = head.map((h, i) => {
+    const vals = rows.map(r => r[i]).filter(v => v !== '' && v != null);
+    const numeric = vals.length > 0 && vals.filter(v => typeof v === 'number' || NUMERIC_CELL.test(String(v))).length >= vals.length * 0.8;
+    return { key: `c${i}`, label: h, align: numeric ? 'right' : 'left' };
+  });
+  const body = rows.map(r => Object.fromEntries(r.map((v, i) => [`c${i}`, v ?? ''])));
+  let summary = [];
+  if (footer) { const k = String(footer).indexOf(': '); summary = [k > 0 ? { label: footer.slice(0, k), value: footer.slice(k + 2) } : { label: '', value: footer }]; }
+  return api.downloadReportPdf({ title, subtitle, columns, rows: body, summary, filename: filename || `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.pdf` })
+    .then(() => notify && notify('PDF downloaded.'))
+    .catch(err => notify ? notify(err.message, 'error') : window.alert(err.message));
 }
 
 /**
@@ -824,6 +917,139 @@ function InvoicePrintable({ sale, companyInfo, docTitle = 'INVOICE' }) {
   );
 }
 
+/* ============================== SEARCH + TYPE-TO-FIND HELPERS ============================== */
+// Part numbers are matched ignoring case, spaces and dashes: "pl 420", "PL-420" and "PL420" are the same.
+const normPart = (s) => String(s ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const normText = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+function productMatches(p, q) {
+  const raw = normText(q);
+  if (!raw) return true;
+  const hay = `${p.name} ${p.sku} ${p.partNumber || ''} ${p.barcode || ''} ${p.brand || ''} ${p.compatibility || ''}`.toLowerCase();
+  if (raw.split(' ').every(term => hay.includes(term))) return true;
+  const c = normPart(raw);
+  return c.length >= 2 && (normPart(p.partNumber).includes(c) || normPart(p.sku).includes(c) || normPart(p.barcode).includes(c));
+}
+// Lower = better: exact part number first, then part number starts-with, then everything else.
+function productRank(p, q) {
+  const c = normPart(q);
+  if (!c) return 3;
+  const pn = normPart(p.partNumber), sk = normPart(p.sku), bc = normPart(p.barcode);
+  if (pn === c || sk === c || bc === c) return 0;
+  if (pn.startsWith(c) || sk.startsWith(c)) return 1;
+  if (pn.includes(c)) return 2;
+  return 3;
+}
+function searchProducts(products, q) {
+  if (!normText(q)) return products;
+  return products.filter(p => productMatches(p, q)).sort((a, b) => productRank(a, q) - productRank(b, q));
+}
+// Exact identification of one product from a scanned/typed code (part number, SKU or barcode).
+function findProductByCode(products, code) {
+  const c = normPart(code);
+  if (!c) return null;
+  return products.find(p => normPart(p.partNumber) === c)
+    || products.find(p => normPart(p.sku) === c)
+    || products.find(p => normPart(p.barcode) === c)
+    || null;
+}
+
+/**
+ * A search box for customers or suppliers. Matching names appear in a list directly BELOW the box
+ * (never over what is being typed); tap one to choose it. If what was typed matches nobody, the last
+ * row says it will be saved as new — the parent saves it automatically (api.resolve…) so the same
+ * person is never created twice.
+ */
+function PartyCombobox({ t, items, selectedId, text, onText, onPick, onClear, placeholder, noun = 'customer', disabled, autoFocus }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
+  useEffect(() => {
+    const close = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
+    // 'click' (not mousedown/touchstart): closing the list earlier would shift the page under the finger and the tap would miss its target.
+    document.addEventListener('click', close);
+    return () => document.removeEventListener('click', close);
+  }, []);
+  const q = normText(text);
+  const digits = String(text || '').replace(/\D/g, '');
+  const matches = q ? items.filter(c => normText(c.name).includes(q) || (digits.length >= 3 && String(c.phone || '').replace(/\D/g, '').includes(digits))).slice(0, 6) : items.slice(0, 6);
+  const exact = items.find(c => normText(c.name) === q);
+  const selected = selectedId != null;
+  return (
+    <div ref={wrapRef} className="relative">
+      <div className="flex items-center gap-2 px-3 py-2 rounded-md" style={{ ...inputStyle(t), borderColor: selected ? t.success : t.border }}>
+        <Search size={14} style={{ color: t.textFaint }} />
+        <input value={text} disabled={disabled} autoFocus={autoFocus} placeholder={placeholder}
+          onChange={e => { onText(e.target.value); if (selected && onClear) onClear(); setOpen(true); }}
+          onFocus={() => setOpen(true)}
+          className="bg-transparent outline-none text-sm w-full" style={{ color: t.text }} autoComplete="off" />
+        {selected && <CheckCircle2 size={15} style={{ color: t.success }} />}
+        {text && !disabled && <button type="button" aria-label="Clear" onClick={() => { onText(''); if (onClear) onClear(); setOpen(true); }}><X size={14} style={{ color: t.textFaint }} /></button>}
+      </div>
+      {open && !selected && (
+        <div className="mt-1 rounded-md overflow-hidden max-h-60 overflow-y-auto" style={{ background: t.surface, border: `1px solid ${t.border}`, boxShadow: '0 6px 18px rgba(0,0,0,0.18)' }}>
+          {matches.map(c => (
+            <button type="button" key={c.id} onClick={() => { onPick(c); setOpen(false); }} className="w-full text-left px-3 py-2 text-sm flex items-center justify-between gap-2" style={{ borderBottom: `1px solid ${t.border}` }}>
+              <span className="min-w-0 truncate">{c.name}</span>
+              <span className="text-xs shrink-0" style={{ color: t.textFaint }}>{c.phone || ''}{c.balance > 0 ? ` · owes ${fmt(c.balance)}` : ''}</span>
+            </button>
+          ))}
+          {q && !exact && (
+            <div className="px-3 py-2 text-xs" style={{ color: t.accent, background: t.accentSoft }}>
+              “{String(text).trim()}” is not in the {noun} list yet — it will be saved as a new {noun} automatically.
+            </div>
+          )}
+          {!q && matches.length === 0 && <div className="px-3 py-2 text-xs" style={{ color: t.textFaint }}>Start typing a {noun} name.</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * A drop-in replacement for a <select> that you can TYPE into: matching options appear right below the box.
+ * options: [{ id, label, sub?, extra? }] — part numbers in `sub` are matched loosely (spaces/dashes ignored).
+ */
+function SearchSelect({ t, label, options, value, onChange, placeholder = 'Type to search…', disabled, style, emptyText = 'No match.' }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState('');
+  const wrapRef = useRef(null);
+  const sel = options.find(o => String(o.id) === String(value));
+  useEffect(() => {
+    const close = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) { setOpen(false); setText(''); } };
+    document.addEventListener('click', close);
+    return () => document.removeEventListener('click', close);
+  }, []);
+  const q = normText(text); const c = normPart(text);
+  const list = (q ? options.filter(o => {
+    const hay = `${o.label} ${o.sub || ''} ${o.extra || ''}`.toLowerCase();
+    return q.split(' ').every(term => hay.includes(term)) || (c.length >= 2 && normPart(o.sub).includes(c));
+  }) : options).slice(0, 30);
+  return (
+    <div ref={wrapRef} className="flex flex-col gap-1.5 text-sm relative" style={style}>
+      {label ? <span style={{ color: t.textMuted }}>{label}</span> : null}
+      <div className="flex items-center gap-2 px-3 py-2 rounded-md" style={{ ...inputStyle(t), opacity: disabled ? 0.6 : 1 }}>
+        <Search size={14} style={{ color: t.textFaint }} />
+        <input disabled={disabled} autoComplete="off" value={open ? text : (sel ? sel.label : '')} placeholder={sel ? sel.label : placeholder}
+          onFocus={() => { setOpen(true); setText(''); }} onChange={e => { setText(e.target.value); setOpen(true); }}
+          className="bg-transparent outline-none text-sm w-full" style={{ color: t.text }} />
+      </div>
+      {open && !disabled && (
+        <div className="rounded-md overflow-y-auto max-h-56" style={{ background: t.surface, border: `1px solid ${t.border}`, boxShadow: '0 6px 18px rgba(0,0,0,0.18)' }}>
+          {list.map(o => (
+            <button type="button" key={o.id} onClick={() => { onChange(String(o.id)); setOpen(false); setText(''); }}
+              className="w-full text-left px-3 py-2 text-sm flex items-center justify-between gap-2" style={{ borderBottom: `1px solid ${t.border}`, background: String(o.id) === String(value) ? t.accentSoft : 'transparent' }}>
+              <span className="min-w-0 truncate">{o.label}</span>
+              {o.sub || o.extra ? <span className="text-xs shrink-0" style={{ color: t.textFaint }}>{[o.sub, o.extra].filter(Boolean).join(' · ')}</span> : null}
+            </button>
+          ))}
+          {list.length === 0 && <div className="px-3 py-2 text-xs" style={{ color: t.textFaint }}>{emptyText}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+const productOptions = (arr, extraFn) => arr.map(p => ({ id: p.id, label: p.name, sub: p.partNumber || p.sku, extra: extraFn ? extraFn(p) : undefined }));
+
 /* ============================== SHARED UI PRIMITIVES ============================== */
 function Card({ t, children, style, className = '' }) {
   return (
@@ -993,6 +1219,12 @@ export default function App() {
   const [permissions, setPermissions] = useState(DEFAULT_PERMISSIONS);
   const [activeModule, setActiveModule] = useState('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  useEffect(() => {
+    if (!mobileNavOpen) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') setMobileNavOpen(false); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileNavOpen]);
   const [desktopNavHidden, setDesktopNavHidden] = useState(false); // desktop: sidebar can be hidden/shown like on the phone
   const toggleNav = () => {
     if (typeof window !== 'undefined' && window.innerWidth >= 768) setDesktopNavHidden(v => !v);
@@ -1026,6 +1258,10 @@ export default function App() {
   // Was previously seeded with 3 fake purchase orders — same reasoning as the empty
   // initial*/auditLog arrays above: real data replaces this immediately on load, and this way
   // a failed fetch shows nothing rather than fabricated purchase orders.
+  const [txnInfo, setTxnInfo] = useState({ canBackdate: false, closedThrough: null });
+  const refreshTxnInfo = () => api.me().then((d) => setTxnInfo({ canBackdate: !!d.user?.canBackdate, closedThrough: d.booksClosedThrough ? String(d.booksClosedThrough).slice(0, 10) : null })).catch(() => {});
+  useEffect(() => { if (currentUser) refreshTxnInfo(); else setTxnInfo({ canBackdate: false, closedThrough: null }); }, [currentUser?.id]); // eslint-disable-line
+  const txnCtx = useMemo(() => ({ ...txnInfo, refresh: refreshTxnInfo }), [txnInfo]); // eslint-disable-line
   const [purchaseOrders, setPurchaseOrders] = useState([]);
   const [returns, setReturns] = useState([]);
   const [quotations, setQuotations] = useState([]);
@@ -1196,6 +1432,7 @@ export default function App() {
   const ctx = { t, theme, role, currentUser, companyInfo, notify, setConfirm, logAudit, addMovement, setActiveModule, permissions, setPermissions, users, setUsers, logout, categories, refetchCategories };
 
   return (
+    <TxnCtx.Provider value={txnCtx}>
     <div style={{ fontFamily: "'Inter',sans-serif", background: t.bg, color: t.text, minHeight: '600px' }} className="w-full flex rounded-xl overflow-hidden">
       <style>{`${FONT_IMPORT} * { box-sizing: border-box; } ::-webkit-scrollbar{width:8px;height:8px;} ::-webkit-scrollbar-thumb{background:${t.border};border-radius:4px;}
         /* Data tables (Products, Customers, Quotations, Invoices, etc.) get column separators
@@ -1210,7 +1447,11 @@ export default function App() {
           #print-area { position: absolute; left: 0; top: 0; width: 100%; }
         }`}</style>
 
-      {/* SIDEBAR */}
+      {/* SIDEBAR — on a phone, tapping anywhere outside the open menu closes it (no need to tap inside it first) */}
+      {mobileNavOpen && (
+        <div className="md:hidden fixed inset-0 z-30" style={{ background: 'rgba(0,0,0,0.45)' }}
+          onPointerDown={() => setMobileNavOpen(false)} onClick={() => setMobileNavOpen(false)} aria-hidden="true" />
+      )}
       <aside className={`flex-col shrink-0 ${mobileNavOpen ? 'flex absolute z-40 h-full' : 'hidden'} ${desktopNavHidden ? 'md:hidden' : 'md:flex md:static'}`}
         style={{ width: '236px', background: t.surface, borderRight: `1px solid ${t.border}` }}>
         <div className="px-5 py-5 flex items-center gap-2.5" style={{ borderBottom: `1px solid ${t.border}` }}>
@@ -1279,7 +1520,7 @@ export default function App() {
           {activeModule === 'stockmgmt' && <StockManagement {...ctx} products={products} setProducts={setProducts} movements={movements} />}
           {activeModule === 'pos' && <POS {...ctx} products={products} setProducts={setProducts} refetchProducts={refetchProducts} refetchMovements={refetchMovements} customers={customers} setCustomers={setCustomers} refetchCustomers={refetchCustomers} sales={sales} setSales={setSales} />}
           {activeModule === 'documents' && <Documents {...ctx} sales={sales} customers={customers} products={products} quotations={quotations} refetchQuotations={refetchQuotations} />}
-          {activeModule === 'whatsapp' && <WhatsAppModule {...ctx} customers={customers} sales={sales} />}
+          {activeModule === 'whatsapp' && <WhatsAppModule {...ctx} customers={customers} setCustomers={setCustomers} refetchCustomers={refetchCustomers} sales={sales} products={products} quotations={quotations} refetchQuotations={refetchQuotations} />}
           {activeModule === 'purchasing' && <Purchasing {...ctx} suppliers={suppliers} products={products} purchaseOrders={purchaseOrders} refetchPurchaseOrders={refetchPurchaseOrders} refetchProducts={refetchProducts} refetchSuppliers={refetchSuppliers} refetchMovements={refetchMovements} />}
           {activeModule === 'customers' && <Customers {...ctx} customers={customers} setCustomers={setCustomers} refetchCustomers={refetchCustomers} sales={sales} setSales={setSales} refetchSales={refetchSales} />}
           {activeModule === 'suppliers' && <Suppliers {...ctx} suppliers={suppliers} refetchSuppliers={refetchSuppliers} purchaseOrders={purchaseOrders} />}
@@ -1293,6 +1534,7 @@ export default function App() {
       <Toast t={t} toast={toast} />
       <ConfirmDialog t={t} data={confirm} onClose={() => setConfirm(null)} />
     </div>
+    </TxnCtx.Provider>
   );
 }
 
@@ -1501,6 +1743,8 @@ function Inventory({ t, products, setProducts, productsLoading, refetchProducts,
   const [qrLoading, setQrLoading] = useState(false);
   const [showInactive, setShowInactive] = useState(false);
   const [inactiveProducts, setInactiveProducts] = useState([]);
+  const [dupOpen, setDupOpen] = useState(false);
+  const [invScanOpen, setInvScanOpen] = useState(false);
   const [statusChangingId, setStatusChangingId] = useState(null);
   const canEdit = ['Admin', 'Manager', 'Inventory'].includes(role);
   const isOwner = !!currentUser?.isOwner;
@@ -1558,10 +1802,7 @@ function Inventory({ t, products, setProducts, productsLoading, refetchProducts,
     }
   };
 
-  const filtered = [...products, ...(showInactive ? inactiveProducts : [])].filter(p =>
-    (category === 'All' || p.category === category) &&
-    (p.name.toLowerCase().includes(search.toLowerCase()) || p.sku.toLowerCase().includes(search.toLowerCase()) || p.partNumber.toLowerCase().includes(search.toLowerCase()))
-  );
+  const filtered = searchProducts([...products, ...(showInactive ? inactiveProducts : [])].filter(p => category === 'All' || p.category === category), search);
 
   const saveProduct = async (data, isNew) => {
     if (!data.name || !data.category || !data.brand || data.sellPrice <= 0 || data.costPrice < 0 || data.stockQty < 0) {
@@ -1569,9 +1810,8 @@ function Inventory({ t, products, setProducts, productsLoading, refetchProducts,
     }
     try {
       if (isNew) {
-        const skuNum = String(products.length + 1).padStart(4, '0');
-        const prefix = data.category.slice(0, 3).toUpperCase();
-        const { product } = await api.createProduct({ ...data, rack: data.location, sku: `${prefix}-${skuNum}` });
+        // The server picks the next free SKU and refuses a part number that already exists.
+        const { product } = await api.createProduct({ ...data, rack: data.location });
         const mapped = productFromApi(product);
         setProducts(prev => [...prev, mapped]);
         logAudit({ action: `Created product ${mapped.name}`, module: 'Products & Inventory', before: '-', after: `Stock: ${mapped.stockQty}` });
@@ -1606,13 +1846,17 @@ function Inventory({ t, products, setProducts, productsLoading, refetchProducts,
           <h1 className="text-xl font-semibold" style={{ fontFamily: "'Space Grotesk',sans-serif" }}>Products & Inventory</h1>
           <p className="text-sm" style={{ color: t.textMuted }}>{products.length} products · {money(products.reduce((s, p) => s + p.stockQty * p.costPrice, 0), companyInfo.currency)} stock value</p>
         </div>
-        {canEdit && <Btn t={t} variant="primary" icon={Plus} onClick={() => setModal('add')}>Add Product</Btn>}
+        <div className="flex gap-2">
+          {canEdit && <Btn t={t} variant="secondary" icon={Search} onClick={() => setDupOpen(true)}>Check duplicates</Btn>}
+          {canEdit && <Btn t={t} variant="primary" icon={Plus} onClick={() => setModal('add')}>Add Product</Btn>}
+        </div>
       </div>
 
       <div className="flex flex-wrap gap-3">
         <div className="flex items-center gap-2 px-3 py-2 rounded-md flex-1 min-w-[220px]" style={{ background: t.surfaceAlt, border: `1px solid ${t.border}` }}>
           <Search size={15} style={{ color: t.textFaint }} />
-          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by name, SKU or part number…" className="bg-transparent outline-none text-sm w-full" style={{ color: t.text }} />
+          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search part number, name or SKU…" className="bg-transparent outline-none text-sm w-full" style={{ color: t.text }} />
+          <button type="button" title="Scan a barcode or part number" onClick={() => setInvScanOpen(true)}><Camera size={16} style={{ color: t.textFaint }} /></button>
         </div>
         <TSelect t={t} value={category} onChange={e => setCategory(e.target.value)} style={{ width: 200 }}>
           <option>All</option>{realCategories.map(c => <option key={c}>{c}</option>)}
@@ -1692,6 +1936,8 @@ function Inventory({ t, products, setProducts, productsLoading, refetchProducts,
       {modal && (
         <ProductModal t={t} initial={modal === 'add' ? null : modal} onClose={() => setModal(null)} onSave={saveProduct} isNew={modal === 'add'} products={products} />
       )}
+      {dupOpen && <DuplicatesModal t={t} onClose={() => setDupOpen(false)} />}
+      {invScanOpen && <ScanModal t={t} products={[...products, ...inactiveProducts]} title="Scan to find a product" confirmLabel="Show this product" onClose={() => setInvScanOpen(false)} onConfirm={(p) => { setSearch(p.partNumber || p.sku); setInvScanOpen(false); }} />}
 
       {qrProduct && (
         <Modal t={t} title={`QR / Barcode — ${qrProduct.name}`} onClose={() => { setQrProduct(null); setQrData(null); }}>
@@ -1726,7 +1972,7 @@ function Inventory({ t, products, setProducts, productsLoading, refetchProducts,
               <tbody>
                 {movements.filter(m => m.productId === historyProduct.id).map(m => (
                   <tr key={m.id} style={{ borderBottom: `1px solid ${t.border}` }}>
-                    <td className="px-3 py-2 text-xs">{m.date}</td>
+                    <td className="px-3 py-2 text-xs"><DateCell t={t} r={m} /></td>
                     <td className="px-3 py-2"><Badge t={t} tone={m.qtyChange >= 0 ? 'success' : 'danger'}>{m.type}</Badge></td>
                     <td className="px-3 py-2" style={{ color: m.qtyChange >= 0 ? t.success : t.danger }}>{m.qtyChange >= 0 ? '+' : ''}{m.qtyChange}</td>
                     <td className="px-3 py-2">{m.balanceAfter}</td>
@@ -1740,6 +1986,37 @@ function Inventory({ t, products, setProducts, productsLoading, refetchProducts,
           </div>
         </Modal>
       )}
+    </div>
+  );
+}
+
+/** Shows products that already use (or nearly use) the part number being typed — including deactivated ones. */
+function PartNumberHint({ t, value, excludeId, onUse }) {
+  const [found, setFound] = useState({ exact: [], products: [] });
+  useEffect(() => {
+    const v = String(value || '').trim();
+    if (normPart(v).length < 2) { setFound({ exact: [], products: [] }); return undefined; }
+    let live = true;
+    const h = setTimeout(() => {
+      api.lookupProducts(v).then(r => { if (live) setFound({ exact: (r.exact || []).filter(p => p.id !== excludeId), products: (r.products || []).filter(p => p.id !== excludeId) }); }).catch(() => {});
+    }, 300);
+    return () => { live = false; clearTimeout(h); };
+  }, [value, excludeId]);
+  const exactIds = new Set(found.exact.map(p => p.id));
+  const similar = found.products.filter(p => !exactIds.has(p.id)).slice(0, 4);
+  if (!found.exact.length && !similar.length) return null;
+  const row = (p, warn) => (
+    <div key={p.id} className="flex items-center justify-between gap-2 text-xs py-1">
+      <span className="min-w-0 truncate"><b>{p.part_number || p.sku}</b> · {p.name}{!p.active && <span style={{ color: t.danger }}> (deactivated)</span>} · {p.stock_qty} in stock</span>
+      {onUse && p.active && <button type="button" className="shrink-0 px-2 py-0.5 rounded" style={{ background: t.accent, color: '#fff' }} onClick={() => onUse(p)}>Use this</button>}
+    </div>
+  );
+  return (
+    <div className="mt-1 p-2 rounded-md" style={{ background: found.exact.length ? t.dangerSoft : t.surfaceAlt, border: `1px solid ${found.exact.length ? t.danger : t.border}` }}>
+      {found.exact.length > 0 && <div className="text-xs font-medium mb-1" style={{ color: t.danger }}>This part number already exists — do not add it again{found.exact.some(p => !p.active) ? ' (reactivate the deactivated one instead)' : ''}:</div>}
+      {found.exact.map(p => row(p, true))}
+      {similar.length > 0 && <div className="text-xs mt-1 mb-0.5" style={{ color: t.textFaint }}>Similar:</div>}
+      {similar.map(p => row(p, false))}
     </div>
   );
 }
@@ -1787,7 +2064,7 @@ function ProductModal({ t, initial, onClose, onSave, isNew, products }) {
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <Field t={t} label="Product Name *"><TInput t={t} value={form.name} onChange={e => set('name', e.target.value)} placeholder="e.g. Cylinder Head Gasket" /></Field>
-        <Field t={t} label="Manufacturer Part Number"><TInput t={t} value={form.partNumber} onChange={e => set('partNumber', e.target.value)} placeholder="e.g. MF-3610245" /></Field>
+        <div className="flex flex-col"><Field t={t} label="Manufacturer Part Number"><TInput t={t} value={form.partNumber} onChange={e => set('partNumber', e.target.value)} placeholder="e.g. MF-3610245" /></Field><PartNumberHint t={t} value={form.partNumber} excludeId={isNew ? undefined : form.id} /></div>
         <Field t={t} label="Category *">
           <TInput t={t} list="category-options" value={form.category} onChange={e => set('category', e.target.value)} placeholder="Type or pick a category" />
           <datalist id="category-options">{categoryOptions.map(c => <option key={c} value={c} />)}</datalist>
@@ -1825,7 +2102,11 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
   const [categoryFilter, setCategoryFilter] = useState('All');
   const realCategories = [...new Set([...(categories || []), ...products.map(p => p.category).filter(Boolean)])].sort();
   const [cart, setCart] = useState([]);
-  const [customerId, setCustomerId] = useState(customers[0]?.id);
+  const [customerId, setCustomerId] = useState(null);
+  const [customerText, setCustomerText] = useState('');
+  const [applyTax, setApplyTax] = useState(true);
+  const [amountPaid, setAmountPaid] = useState('');
+  const [paidMethod, setPaidMethod] = useState('Cash');
   const [discount, setDiscount] = useState(0);
   const [discountMode, setDiscountMode] = useState('percent'); // 'percent' (%) or 'amount' (fixed UGX)
   const [payment, setPayment] = useState('Cash');
@@ -1882,10 +2163,7 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
 
   // Starts from the FULL product list — every item in inventory is browsable here, active
   // or out of stock alike (out-of-stock items still show, just dimmed and unclickable).
-  const filtered = products.filter(p =>
-    (categoryFilter === 'All' || p.category === categoryFilter) &&
-    (p.name.toLowerCase().includes(search.toLowerCase()) || p.sku.toLowerCase().includes(search.toLowerCase()))
-  );
+  const filtered = searchProducts(products.filter(p => categoryFilter === 'All' || p.category === categoryFilter), search);
   // The POS sells SHOP stock only (p.shopQty). Warehouse stock and goods in transit are never
   // sellable here — the server enforces this too, so this is just the friendly front door.
   const outOfShopMessage = (p) => p.warehouseQty > 0
@@ -1904,7 +2182,7 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
       return [...prev, { productId: p.id, sku: p.sku, name: p.name, price: p.sellPrice, cost: p.costPrice, qty: 1, maxQty: p.shopQty }];
     });
   };
-  const findByCode = (code) => products.find(p => p.barcode === code.trim() || p.sku.toLowerCase() === code.trim().toLowerCase());
+  const findByCode = (code) => findProductByCode(products, code);
   const changeQty = (id, delta) => setCart(prev => prev.map(i => i.productId === id ? { ...i, qty: Math.max(1, Math.min(i.maxQty, i.qty + delta)) } : i));
   const removeItem = (id) => setCart(prev => prev.filter(i => i.productId !== id));
 
@@ -1913,38 +2191,69 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
     ? Math.min(Math.max(Number(discount) || 0, 0), subtotal)
     : subtotal * (discount / 100);
   const taxable = subtotal - discountAmt;
-  const tax = taxable * (companyInfo.taxRate / 100);
+  const tax = applyTax ? taxable * (companyInfo.taxRate / 100) : 0;
   const total = taxable + tax;
+  const paidNow = payment === 'Credit' ? Math.max(0, Number(amountPaid) || 0) : 0;
+  const owedNow = Math.max(0, total - paidNow);
+
+  // The customer box is a search box. If a name was typed but not tapped, it is looked up (or saved
+  // as new) on the server — which never creates a second copy of an existing name.
+  const ensureCustomerId = async () => {
+    if (customerId) return customerId;
+    const name = customerText.trim();
+    if (!name) {
+      const walkIn = customers.find(c => /walk[\s-]?in/i.test(c.name));
+      if (walkIn) return walkIn.id;
+      throw new Error('Type or tap a customer name first.');
+    }
+    const { customer, created } = await api.resolveCustomer(name);
+    const mapped = customerFromApi(customer);
+    setCustomers(prev => prev.some(c => c.id === mapped.id) ? prev.map(c => c.id === mapped.id ? mapped : c) : [...prev, mapped]);
+    setCustomerId(mapped.id); setCustomerText(mapped.name);
+    if (created) notify(`New customer "${mapped.name}" saved.`);
+    return mapped.id;
+  };
 
   const [checkingOut, setCheckingOut] = useState(false);
+  const txn = useContext(TxnCtx);
+  const [saleDate, setSaleDate] = useState('');
+  const idem = useIdem();
   const completeSale = async () => {
     if (cart.length === 0) { notify('Cart is empty.', 'error'); return; }
-    const customer = customers.find(c => c.id === customerId);
+    if (payment === 'Credit' && paidNow >= total && total > 0) { notify('Amount paid now must be less than the total. Choose Cash/Card/Mobile Money instead.', 'error'); return; }
     setCheckingOut(true);
     try {
+      const cid = await ensureCustomerId();
+      const customer = customers.find(c => c.id === cid) || { name: customerText };
       const { sale } = await api.createSale({
-        customerId,
+        customerId: cid,
+        applyTax,
+        amountPaid: paidNow,
+        amountPaidMethod: paidMethod,
         items: cart.map(i => ({ productId: i.productId, qty: i.qty })),
         discountPct: discountMode === 'percent' ? discount : 0,
         discountAmount: discountMode === 'amount' ? discount : 0,
         paymentMethod: payment,
-      });
+        ...txnBody(txn, saleDate),
+      }, idem.key());
+      idem.reset();
       // The backend is authoritative for prices/totals — it recomputes everything from the
       // real DB rather than trusting whatever the cart said, so the receipt uses its numbers,
       // not the locally-estimated ones the cart was showing a moment ago.
       const receiptData = {
-        id: sale.id, invoiceNo: sale.invoice_no, date: (sale.created_at || '').slice(0, 10) || todayStr(),
-        customerId, customerName: sale.customerName || customer.name,
+        id: sale.id, invoiceNo: sale.invoice_no, date: (sale.transaction_date || sale.created_at || '').slice(0, 10) || todayStr(),
+        customerId: cid, customerName: sale.customerName || customer.name,
         items: cart.map(i => ({ productId: i.productId, sku: i.sku, name: i.name, price: i.price, qty: i.qty })),
         subtotal: Number(sale.subtotal), discount: Number(sale.discount), tax: Number(sale.tax), total: Number(sale.total),
-        paymentMethod: sale.payment_method, status: sale.status, servedBy: sale.servedBy,
+        paymentMethod: sale.payment_method, status: sale.status, servedBy: sale.servedBy, amountPaid: Number(sale.amount_paid || 0),
       };
       setSales(prev => [receiptData, ...prev]);
       await Promise.all([refetchProducts(), refetchMovements()]); // stock was deducted server-side; reload real quantities/ledger rather than guessing locally
       logAudit({ action: `Completed sale ${sale.invoice_no}`, module: 'POS', before: '-', after: money(Number(sale.total), companyInfo.currency) });
       notify(`Sale ${sale.invoice_no} completed successfully.`);
       setReceipt(receiptData);
-      setCart([]); setDiscount(0); setDiscountMode('percent'); setPayment('Cash');
+      setCart([]); setDiscount(0); setDiscountMode('percent'); setPayment('Cash'); setAmountPaid(''); setPaidMethod('Cash'); setSaleDate('');
+      if (refetchCustomers) refetchCustomers();
     } catch (err) {
       notify(err.message, 'error');
     } finally {
@@ -1963,7 +2272,8 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
           <div className="flex items-center gap-2 flex-wrap">
             <div className="flex items-center gap-2 px-3 py-2 rounded-md flex-1 min-w-[160px]" style={{ background: t.surface, border: `1px solid ${t.border}` }}>
               <Search size={15} style={{ color: t.textFaint }} />
-              <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search or scan barcode…" className="bg-transparent outline-none text-sm w-full" style={{ color: t.text }} />
+              <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search part number, name or SKU…" className="bg-transparent outline-none text-sm w-full" style={{ color: t.text }}
+                onKeyDown={e => { if (e.key === 'Enter') { const hit = findProductByCode(products, search) || (filtered.length === 1 ? filtered[0] : null); if (hit) { addToCart(hit); setSearch(''); } } }} />
             </div>
             <TSelect t={t} value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)} style={{ width: 170 }}>
               <option>All</option>{realCategories.map(c => <option key={c}>{c}</option>)}
@@ -2030,13 +2340,17 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
             ))}
           </div>
           <div style={{ borderTop: `1px solid ${t.border}` }} className="pt-3 flex flex-col gap-2">
-            <Field t={t} label="Customer">
-              <div className="flex items-center gap-1.5">
-                <div className="flex-1"><TSelect t={t} value={customerId} onChange={e => setCustomerId(+e.target.value)}>{customers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</TSelect></div>
-                <button type="button" title="Add new customer" onClick={openAddCustomer} className="p-2 rounded-md shrink-0" style={{ background: t.surfaceAlt, border: `1px solid ${t.border}` }}><Plus size={14} style={{ color: t.textFaint }} /></button>
-                <button type="button" title="Edit selected customer" onClick={openEditCustomer} disabled={!customerId} className="p-2 rounded-md shrink-0" style={{ background: t.surfaceAlt, border: `1px solid ${t.border}`, opacity: customerId ? 1 : 0.5 }}><Pencil size={14} style={{ color: t.textFaint }} /></button>
+            <div className="flex flex-col gap-1.5 text-sm">
+              <span style={{ color: t.textMuted }}>Customer — type a name or phone</span>
+              <div className="flex items-start gap-1.5">
+                <div className="flex-1 min-w-0">
+                  <PartyCombobox t={t} items={customers} selectedId={customerId} text={customerText} onText={setCustomerText}
+                    onPick={c => { setCustomerId(c.id); setCustomerText(c.name); }} onClear={() => setCustomerId(null)}
+                    placeholder="Walk-in customer (or type a name)" noun="customer" />
+                </div>
+                <button type="button" title="Edit selected customer" onClick={openEditCustomer} disabled={!customerId} className="p-2.5 rounded-md shrink-0" style={{ background: t.surfaceAlt, border: `1px solid ${t.border}`, opacity: customerId ? 1 : 0.5 }}><Pencil size={14} style={{ color: t.textFaint }} /></button>
               </div>
-            </Field>
+            </div>
             <div className="grid grid-cols-2 gap-2">
               <Field t={t} label={discountMode === 'amount' ? `Discount (${companyInfo.currency})` : 'Discount %'}>
                 <div className="flex items-center gap-1.5">
@@ -2050,13 +2364,26 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
                 </div>
               </Field>
               <Field t={t} label="Payment"><TSelect t={t} value={payment} onChange={e => setPayment(e.target.value)}><option>Cash</option><option>Card</option><option>Mobile Money</option><option>Credit</option></TSelect></Field>
+              <div className="col-span-2"><TxnDateField t={t} label="Sale date" value={saleDate} onChange={setSaleDate} /></div>
             </div>
           </div>
+          {payment === 'Credit' && (
+            <div className="grid grid-cols-2 gap-2 p-2 rounded-md" style={{ background: t.surfaceAlt }}>
+              <Field t={t} label="Paid now (optional)"><TInput t={t} type="number" inputMode="numeric" min="0" value={amountPaid} onChange={e => setAmountPaid(e.target.value)} placeholder="0" /></Field>
+              <Field t={t} label="Received by"><TSelect t={t} value={paidMethod} onChange={e => setPaidMethod(e.target.value)}><option>Cash</option><option>Mobile Money</option><option>Card</option></TSelect></Field>
+              <p className="col-span-2 text-xs" style={{ color: t.textMuted }}>Customer will still owe <b>{fmt(owedNow)}</b> — it is tracked on their account and you can record further payments later.</p>
+            </div>
+          )}
+          <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
+            <input type="checkbox" checked={applyTax} onChange={e => setApplyTax(e.target.checked)} style={{ width: 16, height: 16 }} />
+            <span>Add tax ({companyInfo.taxRate}%) to this sale</span>
+          </label>
           <div className="text-sm flex flex-col gap-1" style={{ borderTop: `1px solid ${t.border}`, paddingTop: 10 }}>
             <div className="flex justify-between"><span style={{ color: t.textMuted }}>Subtotal</span><span>{fmt(subtotal)}</span></div>
             <div className="flex justify-between"><span style={{ color: t.textMuted }}>Discount</span><span>-{fmt(discountAmt)}</span></div>
-            <div className="flex justify-between"><span style={{ color: t.textMuted }}>Tax ({companyInfo.taxRate}%)</span><span>{fmt(tax)}</span></div>
+            <div className="flex justify-between"><span style={{ color: t.textMuted }}>Tax {applyTax ? `(${companyInfo.taxRate}%)` : '(none)'}</span><span>{fmt(tax)}</span></div>
             <div className="flex justify-between font-semibold text-base pt-1"><span>Total</span><span>{fmt(total)} {companyInfo.currency}</span></div>
+            {payment === 'Credit' && paidNow > 0 && <div className="flex justify-between"><span style={{ color: t.textMuted }}>Balance owed</span><span style={{ color: t.warning }}>{fmt(owedNow)}</span></div>}
           </div>
           <Btn t={t} variant="primary" onClick={completeSale} disabled={checkingOut}>{checkingOut ? 'Processing…' : 'Complete Sale'}</Btn>
         </Card>
@@ -2077,7 +2404,7 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
         </Modal>
       )}
 
-      {scanOpen && <ScanModal t={t} onClose={() => setScanOpen(false)} onConfirm={(p) => { addToCart(p); notify(`${p.name} verified and added to cart.`); setScanOpen(false); }} findByCode={findByCode} products={products} />}
+      {scanOpen && <ScanModal t={t} onClose={() => setScanOpen(false)} onConfirm={(p) => { addToCart(p); notify(`${p.name} verified and added to cart.`); setScanOpen(false); }} products={products} />}
 
       {customerModal && (
         <Modal t={t} title={customerModal === 'add' ? 'Add Customer' : `Edit ${customerModal.name}`} onClose={() => setCustomerModal(null)}
@@ -2097,118 +2424,258 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
   );
 }
 
-function ScanModal({ t, onClose, onConfirm, findByCode, products }) {
-  const videoRef = useRef(null);
-  const streamRef = useRef(null);
-  const detectIntervalRef = useRef(null);
-  const [code, setCode] = useState('');
-  const [cameraError, setCameraError] = useState(null);
-  const [matched, setMatched] = useState(null);
-  const [notFound, setNotFound] = useState(false);
-  const [liveDecoding, setLiveDecoding] = useState(false);
-  const decodeSupported = typeof window !== 'undefined' && 'BarcodeDetector' in window;
+/**
+ * Camera scanner. Point it at a barcode OR at a printed part number — it reads both, finds the product
+ * by part number / SKU / barcode, and shows it. A green line sweeps the frame while it is really working.
+ *  - Barcodes: the browser's BarcodeDetector when present, otherwise the ZXing library (loaded on demand).
+ *  - Printed numbers: OCR (Tesseract, hosted with the app under /scanner so it works without outside servers).
+ * A code that is read but is not in the system says so plainly ("Code not available").
+ */
+const OCR_CONFUSION = (s) => normPart(s).replace(/O/g, '0').replace(/[IL]/g, '1').replace(/S/g, '5').replace(/B/g, '8').replace(/Z/g, '2');
+function ocrCandidates(text) {
+  const out = new Set();
+  String(text || '').split(/\n+/).forEach((line) => {
+    const toks = line.split(/\s+/).map(x => x.replace(/[^A-Za-z0-9\-./]/g, '')).filter(Boolean);
+    toks.forEach((tk, i) => {
+      out.add(tk);
+      if (toks[i + 1]) out.add(tk + toks[i + 1]);
+      if (toks[i + 1] && toks[i + 2]) out.add(tk + toks[i + 1] + toks[i + 2]);
+    });
+    if (toks.length) out.add(toks.join(''));
+  });
+  return [...out].filter(c => normPart(c).length >= 3);
+}
+function matchOcr(products, text) {
+  const cands = ocrCandidates(text);
+  for (const c of cands) { const p = findProductByCode(products, c); if (p) return { product: p, token: c, exact: true }; }
+  // OCR commonly swaps O/0, I/1, S/5, B/8 — accept those on longer codes, flagged as "approximate"
+  for (const c of cands) {
+    const k = OCR_CONFUSION(c);
+    if (k.length < 5) continue;
+    const p = products.find(x => OCR_CONFUSION(x.partNumber).length >= 5 && OCR_CONFUSION(x.partNumber) === k)
+      || products.find(x => OCR_CONFUSION(x.sku) === k);
+    if (p) return { product: p, token: c, exact: false };
+  }
+  const guess = cands.filter(c => /\d/.test(c) && normPart(c).length >= 4).sort((a, b) => normPart(b).length - normPart(a).length)[0];
+  return { product: null, guess: guess || null };
+}
 
-  const submit = (rawCode) => {
-    const value = rawCode ?? code;
-    if (!value.trim()) return;
-    const product = findByCode(value);
-    if (!product) { setNotFound(true); setMatched(null); return; }
-    setNotFound(false);
-    setCode(value);
-    setMatched(product);
+function ScanModal({ t, onClose, onConfirm, products, confirmLabel = 'Confirm & Add to Cart', title = 'Scan barcode or part number' }) {
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const streamRef = useRef(null);
+  const aliveRef = useRef(true);
+  const productsRef = useRef(products);
+  productsRef.current = products;
+  const [phase, setPhase] = useState('starting'); // starting | scanning | found | missing | error
+  const [message, setMessage] = useState('');
+  const [matched, setMatched] = useState(null);
+  const [approx, setApprox] = useState(false);
+  const [missingCode, setMissingCode] = useState('');
+  const [ocrState, setOcrState] = useState('idle'); // idle | loading | ready | failed
+  const [code, setCode] = useState('');
+  const [lastRead, setLastRead] = useState('');
+  const seenRef = useRef({});
+
+  // After "scan again" the video element is new — hook the running camera stream back up to it.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (phase === 'scanning' && v && streamRef.current && v.srcObject !== streamRef.current) { v.srcObject = streamRef.current; v.play().catch(() => {}); }
+  }, [phase]);
+
+  const finishFound = (product, isApprox = false) => { aliveRef.current = false; setApprox(isApprox); setMatched(product); setPhase('found'); };
+  const finishMissing = (raw) => { aliveRef.current = false; setMissingCode(raw); setPhase('missing'); };
+  const restart = () => { seenRef.current = {}; setMatched(null); setMissingCode(''); setCode(''); setLastRead(''); aliveRef.current = true; setPhase('scanning'); loop(); };
+
+  // Typed / handheld-scanner entry
+  const submitTyped = (raw) => {
+    const value = (raw ?? code).trim();
+    if (!value) return;
+    const p = findProductByCode(productsRef.current, value);
+    if (p) finishFound(p); else finishMissing(value);
+  };
+
+  const grabFrame = (crop) => {
+    const v = videoRef.current, c = canvasRef.current;
+    if (!v || !c || v.readyState < 2 || !v.videoWidth) return null;
+    const vw = v.videoWidth, vh = v.videoHeight;
+    const sw = crop ? vw * 0.9 : vw, sh = crop ? vh * 0.45 : vh;
+    const sx = (vw - sw) / 2, sy = (vh - sh) / 2;
+    const scale = Math.min(1, 1100 / sw);
+    c.width = Math.round(sw * scale); c.height = Math.round(sh * scale);
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(v, sx, sy, sw, sh, 0, 0, c.width, c.height);
+    return c;
+  };
+
+  const stateRef = useRef({ detector: null, zxing: null, worker: null, busyOcr: false, busyBar: false });
+  const loop = () => {
+    const st = stateRef.current;
+    const tick = async () => {
+      if (!aliveRef.current) return;
+      // ---- barcode pass (fast) ----
+      if (!st.busyBar) {
+        st.busyBar = true;
+        try {
+          let raw = null;
+          if (st.detector) {
+            const found = await st.detector.detect(videoRef.current);
+            if (found.length && found[0].rawValue) raw = found[0].rawValue;
+          } else if (st.zxing && grabFrame(false)) {
+            try { raw = st.zxing.reader.decode(new st.zxing.BinaryBitmap(new st.zxing.HybridBinarizer(new st.zxing.HTMLCanvasElementLuminanceSource(canvasRef.current)))).getText(); } catch { /* nothing readable in this frame */ }
+          }
+          if (raw && aliveRef.current) {
+            setLastRead(raw);
+            const p = findProductByCode(productsRef.current, raw);
+            if (p) { finishFound(p); st.busyBar = false; return; }
+            const n = normPart(raw); seenRef.current[n] = (seenRef.current[n] || 0) + 1;
+            if (seenRef.current[n] >= 2) { finishMissing(raw); st.busyBar = false; return; }
+          }
+        } catch { /* a single bad frame — try again */ }
+        st.busyBar = false;
+      }
+      // ---- printed-number pass (OCR, slower) ----
+      if (st.worker && !st.busyOcr && aliveRef.current) {
+        st.busyOcr = true;
+        (async () => {
+          try {
+            const cv = grabFrame(true);
+            if (cv) {
+              const ctx = cv.getContext('2d', { willReadFrequently: true });
+              const img = ctx.getImageData(0, 0, cv.width, cv.height); const d = img.data;
+              let min = 255, max = 0;
+              for (let i = 0; i < d.length; i += 4) { const g = (d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11); d[i] = d[i + 1] = d[i + 2] = g; if (g < min) min = g; if (g > max) max = g; }
+              const span = Math.max(40, max - min);
+              for (let i = 0; i < d.length; i += 4) { const g = Math.max(0, Math.min(255, ((d[i] - min) / span) * 255)); d[i] = d[i + 1] = d[i + 2] = g; }
+              ctx.putImageData(img, 0, 0);
+              const { data } = await st.worker.recognize(cv);
+              if (!aliveRef.current) return;
+              const text = (data.text || '').trim();
+              if (text) setLastRead(text.replace(/\s+/g, ' ').slice(0, 60));
+              const r = matchOcr(productsRef.current, text);
+              if (r.product) { finishFound(r.product, !r.exact); return; }
+              if (r.guess) {
+                const n = normPart(r.guess); seenRef.current[n] = (seenRef.current[n] || 0) + 1;
+                if (seenRef.current[n] >= 3) finishMissing(r.guess);
+              }
+            }
+          } catch { /* OCR hiccup — next cycle */ }
+          finally { st.busyOcr = false; }
+        })();
+      }
+      if (aliveRef.current) st.timer = setTimeout(tick, 350);
+    };
+    clearTimeout(st.timer);
+    tick();
   };
 
   useEffect(() => {
-    let cancelled = false;
+    aliveRef.current = true;
+    const st = stateRef.current;
     (async () => {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-        if (cancelled) { stream.getTracks().forEach(tr => tr.stop()); return; }
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+        if (!aliveRef.current) { stream.getTracks().forEach(tr => tr.stop()); return; }
         streamRef.current = stream;
-        if (videoRef.current) videoRef.current.srcObject = stream;
-
-        // Real live decoding — only runs where the browser actually supports it
-        // (Chrome/Edge on desktop and Android as of this writing; not Safari/Firefox).
-        if (decodeSupported) {
-          try {
-            const detector = new window.BarcodeDetector({
-              formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'],
-            });
-            setLiveDecoding(true);
-            detectIntervalRef.current = setInterval(async () => {
-              if (!videoRef.current || videoRef.current.readyState < 2) return;
-              try {
-                const codes = await detector.detect(videoRef.current);
-                if (codes.length > 0 && codes[0].rawValue) {
-                  clearInterval(detectIntervalRef.current);
-                  submit(codes[0].rawValue);
-                }
-              } catch { /* transient per-frame decode failure — just try again next tick */ }
-            }, 400);
-          } catch {
-            setLiveDecoding(false); // BarcodeDetector listed but construction failed — fall back silently
-          }
+        const v = videoRef.current; v.srcObject = stream; await v.play().catch(() => {});
+        setPhase('scanning');
+        if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+          try { st.detector = new window.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'code_93', 'itf', 'codabar', 'qr_code', 'data_matrix'] }); } catch { st.detector = null; }
         }
-      } catch (err) {
-        setCameraError('Camera not available in this browser/context — use the barcode field below (works with USB/Bluetooth scanners too).');
+        loop();
+        if (!st.detector) {
+          import('@zxing/library').then((z) => {
+            const hints = new Map(); hints.set(z.DecodeHintType.TRY_HARDER, true);
+            const reader = new z.MultiFormatReader(); reader.setHints(hints);
+            st.zxing = { reader, BinaryBitmap: z.BinaryBitmap, HybridBinarizer: z.HybridBinarizer, HTMLCanvasElementLuminanceSource: z.HTMLCanvasElementLuminanceSource };
+          }).catch(() => {});
+        }
+        // OCR engine (self-hosted under /scanner)
+        setOcrState('loading');
+        import('tesseract.js').then(async (mod) => {
+          const T = mod.default || mod;
+          const base = `${window.location.origin}/scanner`;
+          const worker = await T.createWorker('eng', 1, { workerPath: `${base}/worker.min.js`, corePath: `${base}/`, langPath: base, gzip: true });
+          await worker.setParameters({ tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/. ', tessedit_pageseg_mode: '6', preserve_interword_spaces: '1' });
+          if (!aliveRef.current) { worker.terminate(); return; }
+          st.worker = worker; setOcrState('ready');
+        }).catch(() => setOcrState('failed'));
+      } catch {
+        setPhase('error');
+        setMessage('The camera could not be opened. Allow camera access in the browser, or type the part number below.');
       }
     })();
     return () => {
-      cancelled = true;
+      aliveRef.current = false;
+      clearTimeout(st.timer);
       if (streamRef.current) streamRef.current.getTracks().forEach(tr => tr.stop());
-      if (detectIntervalRef.current) clearInterval(detectIntervalRef.current);
+      if (st.worker) st.worker.terminate();
     };
   }, []); // eslint-disable-line
 
-  if (matched) {
+  if (phase === 'found' && matched) {
     return (
-      <Modal t={t} title="Verify Before Adding" onClose={onClose}
+      <Modal t={t} title="Product found" onClose={onClose}
         footer={<>
-          <Btn t={t} variant="secondary" onClick={() => { setMatched(null); setCode(''); }}>Not this item — rescan</Btn>
-          <Btn t={t} variant="primary" onClick={() => onConfirm(matched)}>Confirm & Add to Cart</Btn>
+          <Btn t={t} variant="secondary" onClick={restart}>Not this item — scan again</Btn>
+          <Btn t={t} variant="primary" onClick={() => onConfirm(matched)}>{confirmLabel}</Btn>
         </>}>
-        <p className="text-xs mb-3" style={{ color: t.textMuted }}>Confirm this is the correct item before it's added to the sale.</p>
+        {approx && <p className="text-xs mb-2" style={{ color: t.warning }}>The number was read approximately — please check the part number below matches the label.</p>}
         <div className="flex items-center gap-4 p-3 rounded-md" style={{ background: t.surfaceAlt }}>
           <ProductThumb t={t} product={matched} size={72} rounded="rounded-lg" />
           <div>
             <div className="font-semibold">{matched.name}</div>
-            <div className="text-xs" style={{ color: t.textFaint, fontFamily: "'JetBrains Mono',monospace" }}>{matched.sku} · {matched.partNumber}</div>
+            <div className="text-xs" style={{ color: t.textFaint, fontFamily: "'JetBrains Mono',monospace" }}>Part no: {matched.partNumber || '—'} · SKU {matched.sku}</div>
             <div className="text-sm font-medium mt-1">{fmt(matched.sellPrice)}</div>
-            <Badge t={t} tone={matched.stockQty <= matched.reorderLevel ? 'danger' : 'success'}>{matched.stockQty} in stock</Badge>
+            <Badge t={t} tone={(matched.shopQty ?? matched.stockQty) <= matched.reorderLevel ? 'danger' : 'success'}>{matched.shopQty ?? matched.stockQty} in stock{matched.shopQty != null ? ' at shop' : ''}</Badge>
           </div>
         </div>
       </Modal>
     );
   }
 
-  return (
-    <Modal t={t} title="Scan Product Barcode" onClose={onClose}>
-      <div className="rounded-md overflow-hidden mb-3 flex items-center justify-center relative" style={{ background: '#000', aspectRatio: '4/3' }}>
-        {cameraError
-          ? <p className="text-xs text-center p-4" style={{ color: '#9AA5AD' }}>{cameraError}</p>
-          : <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" />}
-        {liveDecoding && !cameraError && (
-          <span className="absolute top-2 left-2 px-2 py-0.5 rounded text-[10px] font-medium flex items-center gap-1" style={{ background: 'rgba(79,174,116,0.9)', color: '#fff' }}>
-            <span className="w-1.5 h-1.5 rounded-full" style={{ background: '#fff' }} /> Live scanning
-          </span>
-        )}
-      </div>
-      {!cameraError && !decodeSupported && (
-        <p className="text-xs mb-2" style={{ color: t.warning }}>This browser doesn't support live barcode decoding (works in Chrome/Edge on desktop and Android). Type or scan the code below instead.</p>
-      )}
-      <p className="text-xs mb-2" style={{ color: t.textMuted }}>{liveDecoding ? 'Point the camera at a barcode — it will be detected automatically. Or type/scan below.' : 'Type or scan the code below — a handheld or Bluetooth scanner works here too.'}</p>
-      <div className="flex gap-2">
-        <TInput t={t} autoFocus value={code} onChange={e => { setCode(e.target.value); setNotFound(false); }} onKeyDown={e => e.key === 'Enter' && submit()} placeholder="Barcode or SKU…" />
-        <Btn t={t} variant="primary" onClick={() => submit()}>Find</Btn>
-      </div>
-      {notFound && <p className="text-xs mt-2" style={{ color: t.danger }}>No product matches "{code}". Check the code and try again.</p>}
-      <div className="mt-4">
-        <p className="text-xs mb-1.5" style={{ color: t.textFaint }}>Try a sample barcode:</p>
-        <div className="flex flex-wrap gap-1.5">
-          {products.slice(0, 5).map(p => (
-            <button key={p.id} onClick={() => setCode(p.barcode)} className="text-xs px-2 py-1 rounded" style={{ background: t.surfaceAlt, color: t.textMuted, fontFamily: "'JetBrains Mono',monospace" }}>{p.barcode}</button>
-          ))}
+  if (phase === 'missing') {
+    return (
+      <Modal t={t} title="Product not available" onClose={onClose}
+        footer={<><Btn t={t} variant="secondary" onClick={onClose}>Close</Btn><Btn t={t} variant="primary" onClick={restart}>Scan again</Btn></>}>
+        <div className="p-3 rounded-md text-sm" style={{ background: t.dangerSoft, color: t.danger }}>
+          <b>Code not available.</b> “{missingCode}” was read, but no product in the system has that part number, SKU or barcode.
         </div>
+        <p className="text-xs mt-2" style={{ color: t.textFaint }}>If the number looks right, the product may not be in the system yet — add it from Purchasing or Products. If it looks wrong, scan again closer to the label.</p>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal t={t} title={title} onClose={onClose}>
+      <style>{`@keyframes roplantScanSweep { 0% { top: 6%; } 50% { top: 92%; } 100% { top: 6%; } }`}</style>
+      <div className="rounded-md overflow-hidden mb-3 flex items-center justify-center relative" style={{ background: '#000', aspectRatio: '4/3' }}>
+        {phase === 'error'
+          ? <p className="text-xs text-center p-4" style={{ color: '#9AA5AD' }}>{message}</p>
+          : <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" data-testid="scan-video" />}
+        {phase === 'error' && <video ref={videoRef} className="hidden" />}
+        <canvas ref={canvasRef} className="hidden" />
+        {phase === 'scanning' && (
+          <>
+            <div className="absolute pointer-events-none" style={{ left: '5%', right: '5%', top: '27%', bottom: '27%', border: '2px solid rgba(79,224,116,0.9)', borderRadius: 8, boxShadow: '0 0 0 9999px rgba(0,0,0,0.25)' }} />
+            <div data-testid="scan-line" className="absolute pointer-events-none" style={{ left: '4%', right: '4%', height: 3, background: '#39ff6a', boxShadow: '0 0 12px 3px rgba(57,255,106,0.85)', animation: 'roplantScanSweep 2s ease-in-out infinite' }} />
+            <span className="absolute top-2 left-2 px-2 py-0.5 rounded text-[10px] font-medium flex items-center gap-1" style={{ background: 'rgba(79,174,116,0.92)', color: '#fff' }}>
+              <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: '#fff' }} /> Scanning…
+            </span>
+          </>
+        )}
+        {phase === 'starting' && <span className="absolute text-xs" style={{ color: '#9AA5AD' }}>Opening camera…</span>}
+      </div>
+      <p className="text-xs mb-1" style={{ color: t.textMuted }}>Hold the barcode or the printed part number inside the green frame. It is read automatically.</p>
+      <p className="text-[11px] mb-2" style={{ color: t.textFaint }}>
+        {ocrState === 'loading' && 'Loading the number reader (first time only)…'}
+        {ocrState === 'ready' && 'Number reader ready.'}
+        {ocrState === 'failed' && 'Number reader could not load — barcodes and typing still work.'}
+        {lastRead && <span data-testid="scan-lastread"> Last read: {lastRead}</span>}
+      </p>
+      <div className="flex gap-2">
+        <TInput t={t} value={code} onChange={e => setCode(e.target.value)} onKeyDown={e => e.key === 'Enter' && submitTyped()} placeholder="Or type / scan the part number…" />
+        <Btn t={t} variant="primary" onClick={() => submitTyped()}>Find</Btn>
       </div>
     </Modal>
   );
@@ -2229,52 +2696,111 @@ function buildWhatsAppLink(phone, message) {
   return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
 }
 
-function WhatsAppModule({ t, customers, sales, companyInfo, notify, logAudit }) {
-  const [customerId, setCustomerId] = useState(customers[0]?.id);
+function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, products, quotations, refetchQuotations, companyInfo, notify, logAudit }) {
+  const [customerId, setCustomerId] = useState(null);
+  const [customerText, setCustomerText] = useState('');
+  const [phoneText, setPhoneText] = useState('');
   const [messageType, setMessageType] = useState('statement');
   const [invoiceId, setInvoiceId] = useState('');
   const [customText, setCustomText] = useState('');
+  const [proforma, setProforma] = useState(null);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [savingQuote, setSavingQuote] = useState(false);
 
   const customer = customers.find(c => c.id === customerId);
   const customerSales = sales.filter(s => s.customerId === customerId);
   const selectedSale = customerSales.find(s => s.id === +invoiceId);
+  const displayName = customer?.name || customerText.trim();
+  const phone = (customer?.phone || phoneText).trim();
+
+  // Typed-but-not-tapped names are looked up (or saved as new) on the server — never duplicated.
+  const ensureCustomer = async () => {
+    if (customer) return customer;
+    const name = customerText.trim();
+    if (!name) throw new Error('Type or tap a customer name first.');
+    const { customer: row, created } = await api.resolveCustomer(name, phoneText.trim() || undefined);
+    const mapped = customerFromApi(row);
+    setCustomers(prev => prev.some(c => c.id === mapped.id) ? prev.map(c => c.id === mapped.id ? mapped : c) : [...prev, mapped]);
+    setCustomerId(mapped.id); setCustomerText(mapped.name);
+    if (created) notify(`New customer "${mapped.name}" saved.`);
+    return mapped;
+  };
 
   const buildMessage = () => {
-    if (!customer) return '';
+    if (!displayName) return '';
     if (messageType === 'custom') return customText;
+    if (messageType === 'proforma') {
+      if (!proforma) return '';
+      const lines = proforma.items.map(i => `• ${i.qty} × ${i.description} — ${money(i.qty * i.unitPrice * (1 - (i.discPct || 0) / 100), companyInfo.currency)}`).join('\n');
+      return `Hello ${displayName}, here is your pro forma invoice from ${companyInfo.name}.\n\nPro forma no: ${proforma.docNo}\nDate: ${proforma.date}\n\n${lines}\n\nTotal: ${money(proforma.total, companyInfo.currency)}${proforma.expiry ? `\nValid until: ${proforma.expiry}` : ''}\n\nThank you for your business.`;
+    }
     if (messageType === 'invoice') {
       if (!selectedSale) return '';
-      return `Hello ${customer.name}, here is your invoice from ${companyInfo.name}.\n\nInvoice: ${selectedSale.invoiceNo}\nDate: ${selectedSale.date}\nTotal: ${money(selectedSale.total, companyInfo.currency)}\nStatus: ${selectedSale.status}\n\n${companyInfo.receiptFooter}`;
+      return `Hello ${displayName}, here is your invoice from ${companyInfo.name}.\n\nInvoice: ${selectedSale.invoiceNo}\nDate: ${selectedSale.date}\nTotal: ${money(selectedSale.total, companyInfo.currency)}${selectedSale.amountPaid > 0 && selectedSale.status !== 'Paid' ? `\nPaid so far: ${money(selectedSale.amountPaid, companyInfo.currency)}\nBalance due: ${money(selectedSale.total - selectedSale.amountPaid, companyInfo.currency)}` : ''}\nStatus: ${selectedSale.status}\n\n${companyInfo.receiptFooter}`;
     }
-    return `Hello ${customer.name}, this is a balance update from ${companyInfo.name}.\n\nCurrent balance: ${money(customer.balance, companyInfo.currency)}${customer.creditLimit ? `\nCredit limit: ${money(customer.creditLimit, companyInfo.currency)}` : ''}\n\nPlease reach out if you have any questions — thank you for your business.`;
+    return `Hello ${displayName}, this is a balance update from ${companyInfo.name}.\n\nCurrent balance: ${money(customer?.balance || 0, companyInfo.currency)}${customer?.creditLimit ? `\nCredit limit: ${money(customer.creditLimit, companyInfo.currency)}` : ''}\n\nPlease reach out if you have any questions — thank you for your business.`;
   };
 
   const message = buildMessage();
 
-  const send = () => {
-    if (!customer?.phone) { notify('This customer has no phone number on file.', 'error'); return; }
+  const send = async () => {
+    if (!phone) { notify('Type the customer\'s phone number first.', 'error'); return; }
     if (!message.trim()) { notify('Nothing to send yet.', 'error'); return; }
-    window.open(buildWhatsAppLink(customer.phone, message), '_blank');
-    logAudit({ action: `Opened WhatsApp to ${customer.name} (${messageType})`, module: 'WhatsApp', after: messageType === 'invoice' ? selectedSale?.invoiceNo : messageType });
-    notify(`WhatsApp opened for ${customer.name} — review the message and tap Send.`);
+    try {
+      const c = await ensureCustomer();
+      // A number typed here is kept on the customer — but only when they had none (never overwrites).
+      if (!c.phone && phoneText.trim()) {
+        try { const r = await api.setCustomerPhone(c.id, phoneText.trim()); setCustomers(prev => prev.map(x => x.id === c.id ? customerFromApi(r.customer) : x)); } catch { /* the message can still be sent */ }
+      }
+      window.open(buildWhatsAppLink(phone, message), '_blank');
+      logAudit({ action: `Opened WhatsApp to ${c.name} (${messageType})`, module: 'WhatsApp', after: messageType === 'invoice' ? selectedSale?.invoiceNo : messageType });
+      notify(`WhatsApp opened for ${c.name} — review the message and tap Send.`);
+    } catch (err) { notify(err.message, 'error'); }
+  };
+
+  const openComposer = async () => {
+    try { await ensureCustomer(); setComposerOpen(true); } catch (err) { notify(err.message, 'error'); }
+  };
+  const saveProforma = async (q) => {
+    setSavingQuote(true);
+    try {
+      const matched = customers.find(c => normText(c.name) === normText(q.customerName));
+      const { quotation } = await api.createQuotation({
+        customerId: matched?.id, customerName: q.customerName, deliverTo: q.deliverTo, account: q.account,
+        yourReference: q.yourReference, taxExempt: q.taxExempt, expiry: q.expiry, items: q.items,
+      });
+      const mapped = quotationFromApi(quotation);
+      if (refetchQuotations) refetchQuotations();
+      logAudit({ action: `Created pro forma #${mapped.docNo} for ${q.customerName}`, module: 'WhatsApp', before: '-', after: money(mapped.total, companyInfo.currency) });
+      notify(`Pro forma #${mapped.docNo} created.`);
+      setProforma(mapped); setComposerOpen(false);
+    } catch (err) { notify(err.message, 'error'); }
+    finally { setSavingQuote(false); }
   };
 
   return (
     <div className="flex flex-col gap-4">
       <div>
         <h1 className="text-xl font-semibold" style={{ fontFamily: "'Space Grotesk',sans-serif" }}>WhatsApp</h1>
-        <p className="text-sm" style={{ color: t.textMuted }}>Send invoices, balances, and messages straight to a customer's WhatsApp.</p>
+        <p className="text-sm" style={{ color: t.textMuted }}>Send invoices, pro formas, balances, and messages straight to a customer's WhatsApp.</p>
       </div>
 
       <Card t={t} className="p-4 flex flex-col gap-3 max-w-xl">
-        <Field t={t} label="Customer">
-          <TSelect t={t} value={customerId} onChange={e => { setCustomerId(+e.target.value); setInvoiceId(''); }}>
-            {customers.map(c => <option key={c.id} value={c.id}>{c.name}{c.phone ? '' : ' (no phone on file)'}</option>)}
-          </TSelect>
+        <div className="flex flex-col gap-1.5 text-sm">
+          <span style={{ color: t.textMuted }}>Customer — type a name or phone</span>
+          <PartyCombobox t={t} items={customers} selectedId={customerId} text={customerText} onText={setCustomerText}
+            onPick={c => { setCustomerId(c.id); setCustomerText(c.name); setInvoiceId(''); setProforma(null); }}
+            onClear={() => { setCustomerId(null); setInvoiceId(''); setProforma(null); }}
+            placeholder="Search or type a customer name" noun="customer" />
+        </div>
+        <Field t={t} label={customer?.phone ? 'Phone number (on file)' : 'Phone number — type it here'}>
+          {customer?.phone
+            ? <div className="px-3 py-2 rounded-md text-sm" style={{ ...inputStyle(t), fontFamily: "'JetBrains Mono',monospace" }}>{customer.phone}</div>
+            : <TInput t={t} type="tel" inputMode="tel" value={phoneText} onChange={e => setPhoneText(e.target.value)} placeholder="e.g. 0772 123 456 or +256772123456" />}
         </Field>
         {customer && (
           <div className="flex items-center justify-between text-xs px-3 py-2 rounded-md" style={{ background: t.surfaceAlt }}>
-            <span style={{ color: t.textMuted, fontFamily: "'JetBrains Mono',monospace" }}>{customer.phone || 'No phone number'}</span>
+            <span style={{ color: t.textMuted }}>{customer.name}</span>
             <Badge t={t} tone={customer.balance > 0 ? 'warning' : 'success'}>Balance: {fmt(customer.balance)}</Badge>
           </div>
         )}
@@ -2283,18 +2809,35 @@ function WhatsAppModule({ t, customers, sales, companyInfo, notify, logAudit }) 
           <TSelect t={t} value={messageType} onChange={e => setMessageType(e.target.value)}>
             <option value="statement">Balance / Statement Summary</option>
             <option value="invoice">Specific Invoice</option>
+            <option value="proforma">Pro forma invoice (create new)</option>
             <option value="custom">Custom Message</option>
           </TSelect>
         </Field>
 
         {messageType === 'invoice' && (
           <Field t={t} label="Invoice">
-            <TSelect t={t} value={invoiceId} onChange={e => setInvoiceId(e.target.value)}>
-              <option value="">Select an invoice…</option>
-              {customerSales.map(s => <option key={s.id} value={s.id}>{s.invoiceNo} — {fmt(s.total)} ({s.status})</option>)}
-            </TSelect>
-            {customerSales.length === 0 && <p className="text-xs mt-1" style={{ color: t.textFaint }}>This customer has no invoices yet.</p>}
+            <SearchSelect t={t} options={customerSales.map(s => ({ id: s.id, label: s.invoiceNo, extra: `${fmt(s.total)} (${s.status})` }))} value={invoiceId} placeholder="Type or pick an invoice…" onChange={v => setInvoiceId(v)} />
+            {!customer && <p className="text-xs mt-1" style={{ color: t.textFaint }}>Tap a customer above to see their invoices.</p>}
+            {customer && customerSales.length === 0 && <p className="text-xs mt-1" style={{ color: t.textFaint }}>This customer has no invoices yet.</p>}
           </Field>
+        )}
+
+        {messageType === 'proforma' && (
+          <div className="flex flex-col gap-2 p-3 rounded-md" style={{ background: t.surfaceAlt }}>
+            {proforma
+              ? <div className="text-sm">Pro forma <b>#{proforma.docNo}</b> ready — {fmt(proforma.total)} {companyInfo.currency}</div>
+              : <div className="text-sm" style={{ color: t.textMuted }}>Create a pro forma for this customer, then send it.</div>}
+            <div className="flex flex-wrap gap-2">
+              <Btn t={t} variant="primary" icon={FileText} onClick={openComposer} disabled={!customerText.trim()}>{proforma ? 'Create another' : 'Create pro forma'}</Btn>
+              {proforma && <Btn t={t} variant="secondary" icon={Download} onClick={() => downloadPdf(`proforma-${proforma.docNo}.pdf`, {
+                companyInfo, docTitle: 'PROFORMA/INVOICE', docNo: proforma.docNo, date: proforma.date,
+                customerLines: [`M/s: ${proforma.customerName}`, proforma.deliverTo ? `Deliver To: ${proforma.deliverTo}` : null].filter(Boolean),
+                items: proforma.items.map(i => ({ qty: i.qty, particulars: i.description, rate: i.unitPrice * (1 - i.discPct / 100), amount: i.qty * i.unitPrice * (1 - i.discPct / 100) })),
+                subtotal: proforma.subtotal, vat: proforma.tax, total: proforma.total, footer: 'All accounts are due on demand',
+              })}>Download PDF</Btn>}
+            </div>
+            {!customerText.trim() && <p className="text-xs" style={{ color: t.textFaint }}>Type the customer's name above first.</p>}
+          </div>
         )}
 
         {messageType === 'custom' && (
@@ -2311,17 +2854,18 @@ function WhatsAppModule({ t, customers, sales, companyInfo, notify, logAudit }) 
           </div>
         </div>
 
-        <Btn t={t} variant="primary" icon={Send} onClick={send} disabled={!customer?.phone || !message.trim()}>Open in WhatsApp</Btn>
+        <Btn t={t} variant="primary" icon={Send} onClick={send} disabled={!phone || !message.trim()}>Open in WhatsApp</Btn>
 
         <div className="text-xs p-3 rounded-md" style={{ background: t.warningSoft, color: t.warning }}>
-          This opens WhatsApp with the message ready to go — a person still taps Send. To share an
-          invoice PDF, download it first from Quotations & Invoices, then attach that file inside
-          the WhatsApp chat once it opens. Sending automatically with no one involved, or attaching
-          a file directly from here, needs WhatsApp's paid Business API (a Meta-verified business
-          account and access token) — that's a backend integration for later, not something a free
-          link can do.
+          This opens WhatsApp with the message ready to go — a person still taps Send. To share a PDF,
+          download it first (pro forma: "Download PDF" above; invoices: Quotations & Invoices), then attach
+          it inside the WhatsApp chat once it opens. Sending automatically with no one involved needs
+          WhatsApp's paid Business API — a backend integration for later.
         </div>
       </Card>
+
+      {composerOpen && <QuotationComposer t={t} customers={customers} products={products} companyInfo={companyInfo} nextDocNo={3728 + (quotations?.length || 0) + 1}
+        initialCustomerName={customer?.name || customerText.trim()} onClose={() => setComposerOpen(false)} onSave={saveProforma} notify={notify} saving={savingQuote} />}
     </div>
   );
 }
@@ -2405,7 +2949,7 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
               {sales.map(s => (
                 <tr key={s.id} style={{ borderBottom: `1px solid ${t.border}` }}>
                   <td className="px-4 py-3" style={{ fontFamily: "'JetBrains Mono',monospace" }}>{s.invoiceNo}</td>
-                  <td className="px-4 py-3 text-xs">{s.date}</td>
+                  <td className="px-4 py-3 text-xs"><DateCell t={t} r={s} /></td>
                   <td className="px-4 py-3">{s.customerName}</td>
                   <td className="px-4 py-3">{fmt(s.total)}</td>
                   <td className="px-4 py-3 text-xs">{s.paymentMethod}</td>
@@ -2459,8 +3003,8 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
  * ProformaDocument (the printed version), so what you build here is exactly what prints.
  * Uses companyInfo.taxRate (not a hardcoded rate) so VAT always matches Settings.
  */
-function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onClose, onSave, notify, saving }) {
-  const [customerName, setCustomerName] = useState('');
+function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onClose, onSave, notify, saving, initialCustomerName = '' }) {
+  const [customerName, setCustomerName] = useState(initialCustomerName);
   const [deliverTo, setDeliverTo] = useState('');
   const [yourReference, setYourReference] = useState('');
   const [expiry, setExpiry] = useState(() => { const d = new Date(); d.setDate(d.getDate() + 14); return d.toISOString().slice(0, 10); });
@@ -2551,8 +3095,8 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
                 <td style={cell}><input type="number" min="1" value={line.qty} onChange={e => updateLine(idx, { qty: e.target.value })} style={{ ...lineInput, textAlign: 'center', borderBottom: 'none' }} /></td>
                 <td style={{ ...cell, textAlign: 'left' }}>
                   <input list="quote-product-suggestions" value={line.description}
-                    onChange={e => { const val = e.target.value; const p = products.find(pr => pr.name === val); updateLine(idx, { description: val, unitPrice: p ? p.sellPrice : line.unitPrice }); }}
-                    placeholder="Type or pick a product…" style={{ ...lineInput, borderBottom: 'none' }} />
+                    onChange={e => { const val = e.target.value; const p = products.find(pr => pr.name === val) || findProductByCode(products, val); updateLine(idx, { description: p ? p.name : val, unitPrice: p ? p.sellPrice : line.unitPrice }); }}
+                    placeholder="Type part number or name…" style={{ ...lineInput, borderBottom: 'none' }} />
                 </td>
                 <td style={cell}><input type="number" value={line.unitPrice} onChange={e => updateLine(idx, { unitPrice: e.target.value })} style={{ ...lineInput, textAlign: 'right', borderBottom: 'none' }} /></td>
                 <td style={{ ...cell, textAlign: 'right' }}>{fmt((Number(line.qty) || 0) * (Number(line.unitPrice) || 0))}</td>
@@ -2561,7 +3105,7 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
             ))}
           </tbody>
         </table>
-        <datalist id="quote-product-suggestions">{products.map(p => <option key={p.id} value={p.name} />)}</datalist>
+        <datalist id="quote-product-suggestions">{products.map(p => <option key={p.id} value={p.name}>{p.partNumber || p.sku}</option>)}</datalist>
         <button onClick={addLine} className="text-sm mt-2 flex items-center gap-1" style={{ color: '#2563eb' }}><Plus size={13} /> Add line item</button>
 
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, marginTop: 8 }}>
@@ -2608,30 +3152,139 @@ function QuotationPrintable({ quote, companyInfo }) {
 }
 
 /* ============================== PURCHASING ============================== */
+/**
+ * One purchase line: a search box for the product (part number, name or SKU). Matches appear below it;
+ * tap one to pick it. If nothing matches, the line becomes a NEW product — a few fields appear and the
+ * product is saved automatically when the order is created (the server refuses a part number that exists).
+ */
+function PurchaseLine({ t, line, products, categoryOptions, onChange, onRemove, canRemove }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
+  useEffect(() => {
+    const close = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
+    document.addEventListener('click', close);
+    return () => document.removeEventListener('click', close);
+  }, []);
+  const picked = line.productId != null;
+  const matches = line.text.trim() ? searchProducts(products, line.text).slice(0, 6) : [];
+  const isNew = !picked && line.text.trim().length > 0 && matches.length === 0;
+  const np = line.newProduct;
+  const setNew = (patch) => onChange({ newProduct: { ...np, ...patch } });
+  return (
+    <div className="p-3 rounded-md flex flex-col gap-2" style={{ background: t.surfaceAlt, border: `1px solid ${picked ? t.success : t.border}` }}>
+      <div className="flex items-start gap-2">
+        <div className="flex-1 min-w-0" ref={wrapRef}>
+          <div className="text-xs mb-1" style={{ color: t.textMuted }}>Product — type a part number or name</div>
+          <div className="flex items-center gap-2 px-3 py-2 rounded-md" style={inputStyle(t)}>
+            <Search size={14} style={{ color: t.textFaint }} />
+            <input value={line.text} placeholder="e.g. PL420 or brake pad" autoComplete="off"
+              onChange={e => { onChange({ text: e.target.value, productId: null, newProduct: { ...np, name: e.target.value } }); setOpen(true); }}
+              onFocus={() => setOpen(true)} className="bg-transparent outline-none text-sm w-full" style={{ color: t.text }} />
+            {picked && <CheckCircle2 size={15} style={{ color: t.success }} />}
+          </div>
+          {open && !picked && matches.length > 0 && (
+            <div className="mt-1 rounded-md overflow-hidden max-h-56 overflow-y-auto" style={{ background: t.surface, border: `1px solid ${t.border}`, boxShadow: '0 6px 18px rgba(0,0,0,0.18)' }}>
+              {matches.map(p => (
+                <button type="button" key={p.id} onClick={() => { onChange({ productId: p.id, text: p.name, unitCost: line.unitCost || p.costPrice || '' }); setOpen(false); }}
+                  className="w-full text-left px-3 py-2 text-sm flex items-center justify-between gap-2" style={{ borderBottom: `1px solid ${t.border}` }}>
+                  <span className="min-w-0 truncate">{p.name}</span>
+                  <span className="text-xs shrink-0" style={{ color: t.textFaint, fontFamily: "'JetBrains Mono',monospace" }}>{p.partNumber || p.sku} · {p.stockQty} in stock</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        {canRemove && <button type="button" onClick={onRemove} className="mt-6"><X size={16} style={{ color: t.danger }} /></button>}
+      </div>
+      {isNew && (
+        <div className="p-2 rounded-md flex flex-col gap-2" style={{ background: t.accentSoft }}>
+          <div className="text-xs font-medium" style={{ color: t.accent }}>Not in the system — it will be saved as a new product when you create the order.</div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <Field t={t} label="Product name *"><TInput t={t} value={np.name} onChange={e => setNew({ name: e.target.value })} /></Field>
+            <div>
+              <Field t={t} label="Part number"><TInput t={t} value={np.partNumber} onChange={e => setNew({ partNumber: e.target.value })} placeholder="e.g. PL420" /></Field>
+              <PartNumberHint t={t} value={np.partNumber} onUse={(p) => onChange({ productId: p.id, text: p.name, unitCost: line.unitCost || p.cost_price || '' })} />
+            </div>
+            <Field t={t} label="Category *"><TInput t={t} list="po-category-options" value={np.category} onChange={e => setNew({ category: e.target.value })} placeholder="Type or pick" /></Field>
+            <Field t={t} label="Selling price *"><TInput t={t} type="number" inputMode="numeric" value={np.sellPrice} onChange={e => setNew({ sellPrice: e.target.value })} /></Field>
+          </div>
+          <datalist id="po-category-options">{categoryOptions.map(c => <option key={c} value={c} />)}</datalist>
+        </div>
+      )}
+      <div className="grid grid-cols-2 gap-2">
+        <Field t={t} label="Qty"><TInput t={t} type="number" inputMode="numeric" value={line.qty} onChange={e => onChange({ qty: e.target.value })} /></Field>
+        <Field t={t} label="Unit cost"><TInput t={t} type="number" inputMode="numeric" value={line.unitCost} onChange={e => onChange({ unitCost: e.target.value })} /></Field>
+      </div>
+    </div>
+  );
+}
+
+const blankPurchaseLine = () => ({ productId: null, text: '', qty: 1, unitCost: '', newProduct: { name: '', partNumber: '', category: '', sellPrice: '' } });
+
 function Purchasing({ t, suppliers, products, purchaseOrders, refetchPurchaseOrders, refetchProducts, refetchSuppliers, refetchMovements, companyInfo, notify, logAudit }) {
   const [modal, setModal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [receivingId, setReceivingId] = useState(null);
-  const [form, setForm] = useState({ supplierId: suppliers[0]?.id, items: [{ productId: products[0]?.id, qty: 1, unitCost: products[0]?.costPrice || 0 }] });
+  const txn = useContext(TxnCtx);
+  const [poDate, setPoDate] = useState('');
+  const [receiveDate, setReceiveDate] = useState('');
+  const idemCreate = useIdem();
+  const idemReceive = useIdem();
+  const [form, setForm] = useState({ supplierId: null, supplierText: '', items: [blankPurchaseLine()] });
+  const categoryOptions = [...new Set([...CATEGORIES, ...products.map(p => p.category).filter(Boolean)])].sort();
 
-  const addLine = () => setForm(f => ({ ...f, items: [...f.items, { productId: products[0]?.id, qty: 1, unitCost: products[0]?.costPrice || 0 }] }));
-  const updateLine = (idx, key, val) => setForm(f => ({ ...f, items: f.items.map((it, i) => i === idx ? { ...it, [key]: val } : it) }));
+  const addLine = () => setForm(f => ({ ...f, items: [...f.items, blankPurchaseLine()] }));
+  const updateLine = (idx, patch) => setForm(f => ({ ...f, items: f.items.map((it, i) => i === idx ? { ...it, ...patch } : it) }));
   const removeLine = (idx) => setForm(f => ({ ...f, items: f.items.filter((_, i) => i !== idx) }));
-  const total = form.items.reduce((s, i) => s + i.qty * i.unitCost, 0);
+  const total = form.items.reduce((s, i) => s + (Number(i.qty) || 0) * (Number(i.unitCost) || 0), 0);
 
   const createPO = async () => {
-    if (form.items.some(i => i.qty <= 0 || i.unitCost <= 0)) { notify('Each line item needs a valid quantity and cost.', 'error'); return; }
+    if (!form.supplierId && !form.supplierText.trim()) { notify('Type or tap a supplier first.', 'error'); return; }
+    for (const [n, i] of form.items.entries()) {
+      if (!(Number(i.qty) > 0) || !(Number(i.unitCost) > 0)) { notify(`Line ${n + 1}: enter a quantity and a cost.`, 'error'); return; }
+      if (i.productId == null) {
+        if (!i.text.trim()) { notify(`Line ${n + 1}: choose or type a product.`, 'error'); return; }
+        if (!i.newProduct.name.trim() || !i.newProduct.category.trim() || !(Number(i.newProduct.sellPrice) > 0)) { notify(`Line ${n + 1}: a new product needs a name, category and selling price.`, 'error'); return; }
+      }
+    }
     setSubmitting(true);
     try {
-      const { purchaseOrder } = await api.createPurchaseOrder({
-        supplierId: +form.supplierId,
-        items: form.items.map(i => ({ productId: +i.productId, qty: +i.qty, unitCost: +i.unitCost })),
-      });
+      // 1) supplier: tapped, or typed (found or saved as new — never duplicated)
+      let supplierId = form.supplierId;
+      if (!supplierId) {
+        const { supplier, created } = await api.resolveSupplier(form.supplierText.trim());
+        supplierId = supplier.id;
+        setForm(f => ({ ...f, supplierId }));
+        if (created) notify(`New supplier "${supplier.name}" saved.`);
+        await refetchSuppliers();
+      }
+      // 2) new products: saved one by one; a part number that already exists is refused by the server
+      const lines = [];
+      let createdAny = false;
+      for (const [n, i] of form.items.entries()) {
+        let productId = i.productId;
+        if (productId == null) {
+          const np = i.newProduct;
+          try {
+            const { product } = await api.createProduct({
+              name: np.name.trim(), partNumber: np.partNumber.trim() || null, category: np.category.trim(),
+              costPrice: Number(i.unitCost), sellPrice: Number(np.sellPrice), stockQty: 0, reorderLevel: 0, primarySupplierId: supplierId,
+            });
+            productId = product.id; createdAny = true;
+            updateLine(n, { productId, text: product.name }); // so a retry never creates it twice
+            logAudit({ action: `Created product ${product.name} from a purchase order`, module: 'Purchasing', before: '-', after: product.sku });
+          } catch (err) { throw new Error(`Line ${n + 1}: ${err.message}`); }
+        }
+        lines.push({ productId: +productId, qty: +i.qty, unitCost: +i.unitCost });
+      }
+      if (createdAny) await refetchProducts();
+      const { purchaseOrder } = await api.createPurchaseOrder({ supplierId: +supplierId, items: lines, ...txnBody(txn, poDate) }, idemCreate.key());
+      idemCreate.reset(); setPoDate('');
       await refetchPurchaseOrders();
       logAudit({ action: `Created ${purchaseOrder.po_no}`, module: 'Purchasing', before: '-', after: money(total, companyInfo.currency) });
       notify(`Purchase order ${purchaseOrder.po_no} created.`);
       setModal(false);
-      setForm({ supplierId: suppliers[0]?.id, items: [{ productId: products[0]?.id, qty: 1, unitCost: products[0]?.costPrice || 0 }] });
+      setForm({ supplierId: null, supplierText: '', items: [blankPurchaseLine()] });
     } catch (err) {
       notify(err.message, 'error');
     } finally {
@@ -2647,10 +3300,12 @@ function Purchasing({ t, suppliers, products, purchaseOrders, refetchPurchaseOrd
     if (lines.length === 0) { notify('Nothing outstanding to receive on this order.', 'error'); return; }
     setReceivingId(po.id);
     try {
-      const { purchaseOrder } = await api.receivePurchaseOrder(po.id, { lines });
+      const { purchaseOrder } = await api.receivePurchaseOrder(po.id, { lines, ...txnBody(txn, receiveDate) }, idemReceive.key());
+      idemReceive.reset();
       await Promise.all([refetchPurchaseOrders(), refetchProducts(), refetchSuppliers(), refetchMovements()]);
       logAudit({ action: `Received ${po.poNo} (${purchaseOrder.grn_no})`, module: 'Purchasing', before: po.status, after: purchaseOrder.status });
       notify(`${po.poNo} received and stock updated (${purchaseOrder.grn_no}).`);
+      setReceiveDate('');
     } catch (err) {
       notify(err.message, 'error');
     } finally {
@@ -2668,6 +3323,10 @@ function Purchasing({ t, suppliers, products, purchaseOrders, refetchPurchaseOrd
         <Btn t={t} variant="primary" icon={Plus} onClick={() => setModal(true)}>New Purchase Order</Btn>
       </div>
 
+      {txn.canBackdate && (
+        <Card t={t} className="p-3"><TxnDateField t={t} label="Date goods were received (used when you press Receive)" value={receiveDate} onChange={setReceiveDate} /></Card>
+      )}
+
       <Card t={t} className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['PO #', 'Supplier', 'Date', 'Items', 'QTY', 'Total', 'Status', 'GRN', ''].map(h => <th key={h} className="text-left px-4 py-3 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
@@ -2676,7 +3335,7 @@ function Purchasing({ t, suppliers, products, purchaseOrders, refetchPurchaseOrd
               <tr key={po.id} style={{ borderBottom: `1px solid ${t.border}` }}>
                 <td className="px-4 py-3 font-medium" style={{ fontFamily: "'JetBrains Mono',monospace" }}>{po.poNo}</td>
                 <td className="px-4 py-3">{po.supplierName}</td>
-                <td className="px-4 py-3 text-xs">{(po.createdAt || '').slice(0, 10)}</td>
+                <td className="px-4 py-3 text-xs"><DateCell t={t} r={po} />{po.receivedDate && <div className="text-[10px]" style={{ color: t.textFaint }}>received {po.receivedDate}</div>}</td>
                 <td className="px-4 py-3 text-xs">{po.items.map(i => products.find(p => p.id === i.productId)?.name || `#${i.productId}`).join(', ')}</td>
                 <td className="px-4 py-3 font-medium">{po.items.reduce((s, i) => s + Number(i.qtyOrdered || 0), 0)}</td>
                 <td className="px-4 py-3">{fmt(po.total)}</td>
@@ -2696,18 +3355,20 @@ function Purchasing({ t, suppliers, products, purchaseOrders, refetchPurchaseOrd
             <Btn t={t} variant="secondary" onClick={() => setModal(false)}>Cancel</Btn>
             <Btn t={t} variant="primary" onClick={createPO} disabled={submitting}>{submitting ? 'Creating…' : 'Create Order'}</Btn>
           </>}>
-          <Field t={t} label="Supplier"><TSelect t={t} value={form.supplierId} onChange={e => setForm(f => ({ ...f, supplierId: e.target.value }))}>{suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</TSelect></Field>
-          <div className="mt-3 flex flex-col gap-2">
+          <div className="flex flex-col gap-1.5 text-sm">
+            <span style={{ color: t.textMuted }}>Supplier — type a name</span>
+            <PartyCombobox t={t} items={suppliers} selectedId={form.supplierId} text={form.supplierText}
+              onText={v => setForm(f => ({ ...f, supplierText: v }))} onPick={sp => setForm(f => ({ ...f, supplierId: sp.id, supplierText: sp.name }))}
+              onClear={() => setForm(f => ({ ...f, supplierId: null }))} placeholder="Search or type a new supplier" noun="supplier" />
+          </div>
+          <div className="mt-3 flex flex-col gap-3">
             {form.items.map((line, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-end">
-                <div className="col-span-5"><Field t={t} label="Product"><TSelect t={t} value={line.productId} onChange={e => updateLine(idx, 'productId', e.target.value)}>{products.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</TSelect></Field></div>
-                <div className="col-span-3"><Field t={t} label="Qty"><TInput t={t} type="number" value={line.qty} onChange={e => updateLine(idx, 'qty', +e.target.value)} /></Field></div>
-                <div className="col-span-3"><Field t={t} label="Unit Cost"><TInput t={t} type="number" value={line.unitCost} onChange={e => updateLine(idx, 'unitCost', +e.target.value)} /></Field></div>
-                <div className="col-span-1 pb-2">{form.items.length > 1 && <button onClick={() => removeLine(idx)}><X size={16} style={{ color: t.danger }} /></button>}</div>
-              </div>
+              <PurchaseLine key={idx} t={t} line={line} products={products} categoryOptions={categoryOptions}
+                onChange={(patch) => updateLine(idx, patch)} onRemove={() => removeLine(idx)} canRemove={form.items.length > 1} />
             ))}
           </div>
           <button onClick={addLine} className="text-sm mt-2 flex items-center gap-1" style={{ color: t.steel }}><Plus size={14} /> Add line item</button>
+          <div className="mt-3"><TxnDateField t={t} label="Order date" value={poDate} onChange={setPoDate} /></div>
         </Modal>
       )}
     </div>
@@ -2719,6 +3380,7 @@ function Customers({ t, customers, setCustomers, refetchCustomers, sales, setSal
   const [modal, setModal] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState(null);
   const [statementFor, setStatementFor] = useState(null);
+  const [dupOpen, setDupOpen] = useState(false);
   const [form, setForm] = useState({ name: '', phone: '', email: '', creditLimit: 0 });
   const isOwner = !!currentUser?.isOwner;
   const canEditStatement = isOwner || role === 'Manager';
@@ -2787,7 +3449,10 @@ function Customers({ t, customers, setCustomers, refetchCustomers, sales, setSal
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div><h1 className="text-xl font-semibold" style={{ fontFamily: "'Space Grotesk',sans-serif" }}>Customers</h1><p className="text-sm" style={{ color: t.textMuted }}>{customers.length} customers on file</p></div>
-        <Btn t={t} variant="primary" icon={Plus} onClick={() => setModal(true)}>Add Customer</Btn>
+        <div className="flex gap-2">
+          {(isOwner || role === 'Manager') && <Btn t={t} variant="secondary" icon={Search} onClick={() => setDupOpen(true)}>Check duplicates</Btn>}
+          <Btn t={t} variant="primary" icon={Plus} onClick={() => setModal(true)}>Add Customer</Btn>
+        </div>
       </div>
       <Card t={t} className="overflow-x-auto">
         <table className="w-full text-sm">
@@ -2832,33 +3497,141 @@ function Customers({ t, customers, setCustomers, refetchCustomers, sales, setSal
       )}
 
       {statementFor && (
-        <Modal t={t} title={`Statement — ${statementFor.name}`} onClose={() => setStatementFor(null)} wide>
-          <div className="flex justify-between text-sm mb-3"><span style={{ color: t.textMuted }}>Credit Limit: {fmt(statementFor.creditLimit)}</span><span className="font-semibold">Balance: {fmt(statementFor.balance)} {companyInfo.currency}</span></div>
-          {canEditStatement && <p className="text-xs mb-2" style={{ color: t.textFaint }}>As {role}, you can correct a transaction's payment status below. Quantities and amounts stay locked to protect the stock ledger.</p>}
-          <table className="w-full text-sm">
-            <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['Invoice', 'Date', 'Amount', 'Status', canEditStatement ? '' : null].filter(Boolean).map(h => <th key={h} className="text-left px-3 py-2 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
-            <tbody>
-              {sales.filter(s => s.customerId === statementFor.id).map(s => (
-                <tr key={s.id} style={{ borderBottom: `1px solid ${t.border}` }}>
-                  <td className="px-3 py-2" style={{ fontFamily: "'JetBrains Mono',monospace" }}>{s.invoiceNo}</td>
-                  <td className="px-3 py-2 text-xs">{s.date}</td>
-                  <td className="px-3 py-2">{fmt(s.total)}</td>
-                  <td className="px-3 py-2"><Badge t={t} tone={s.status === 'Paid' ? 'success' : 'warning'}>{s.status}</Badge></td>
-                  {canEditStatement && (
-                    <td className="px-3 py-2">
-                      {s.status === 'Credit'
-                        ? <Btn t={t} variant="secondary" onClick={() => setSaleStatus(s, 'Paid')} disabled={correctingStatus}>Mark Paid</Btn>
-                        : <Btn t={t} variant="secondary" onClick={() => setSaleStatus(s, 'Credit')} disabled={correctingStatus}>Mark Credit</Btn>}
-                    </td>
-                  )}
-                </tr>
-              ))}
-              {sales.filter(s => s.customerId === statementFor.id).length === 0 && <tr><td colSpan={canEditStatement ? 5 : 4} className="px-3 py-6 text-center text-sm" style={{ color: t.textFaint }}>No transactions yet.</td></tr>}
-            </tbody>
-          </table>
-        </Modal>
+        <CustomerStatementModal t={t} customer={customers.find(c => c.id === statementFor.id) || statementFor} onClose={() => setStatementFor(null)}
+          companyInfo={companyInfo} notify={notify} logAudit={logAudit} role={role} canEditStatement={canEditStatement}
+          onChanged={() => Promise.all([refetchSales(), refetchCustomers()])} setSaleStatus={setSaleStatus} correctingStatus={correctingStatus} />
       )}
+      {dupOpen && <DuplicatesModal t={t} onClose={() => setDupOpen(false)} />}
     </div>
+  );
+}
+
+/** Per-invoice view of a customer's account: what was paid, what is still owed, and a way to record each payment. */
+function CustomerStatementModal({ t, customer, onClose, companyInfo, notify, logAudit, role, canEditStatement, onChanged, setSaleStatus, correctingStatus }) {
+  const [data, setData] = useState(null);
+  const [payFor, setPayFor] = useState(null); // an invoice row, or 'account' for "any amount"
+  const [amount, setAmount] = useState('');
+  const [method, setMethod] = useState('Cash');
+  const [note, setNote] = useState('');
+  const [saving, setSaving] = useState(false);
+  const canReceive = ['Admin', 'Manager', 'Accountant', 'Sales'].includes(role);
+  const txn = useContext(TxnCtx);
+  const [payDate, setPayDate] = useState('');
+  const idem = useIdem();
+  const load = () => api.customerStatement(customer.id).then(setData).catch(err => notify(err.message, 'error'));
+  useEffect(() => { load(); }, [customer.id, customer.balance]); // eslint-disable-line
+  const sales = data?.sales || [];
+  const dueOf = (s) => (['Credit', 'Partially Paid'].includes(s.status) ? Math.max(0, Number(s.total) - Number(s.amount_paid || 0)) : 0);
+  const openPay = (target) => { setPayFor(target); setAmount(target === 'account' ? String(customer.balance) : String(dueOf(target))); setNote(''); setMethod('Cash'); };
+  const submitPay = async () => {
+    const amt = Number(amount);
+    if (!(amt > 0)) { notify('Enter the amount received.', 'error'); return; }
+    setSaving(true);
+    try {
+      if (payFor === 'account') await api.payCustomer(customer.id, { amount: amt, method, ...txnBody(txn, payDate) }, idem.key());
+      else await api.recordSalePayment(payFor.id, { amount: amt, method, note: note || undefined, ...txnBody(txn, payDate) }, idem.key());
+      idem.reset(); setPayDate('');
+      logAudit({ action: `Recorded payment of ${amt} from ${customer.name}${payFor === 'account' ? '' : ` on ${payFor.invoice_no}`}`, module: 'Customers', before: '-', after: String(amt) });
+      notify(`Payment of ${money(amt, companyInfo.currency)} recorded.`);
+      setPayFor(null);
+      await Promise.all([load(), onChanged()]);
+    } catch (err) { notify(err.message, 'error'); }
+    finally { setSaving(false); }
+  };
+  return (
+    <Modal t={t} title={`Statement — ${customer.name}`} onClose={onClose} wide>
+      <div className="flex flex-wrap justify-between items-center gap-2 text-sm mb-3">
+        <span style={{ color: t.textMuted }}>Credit limit: {fmt(customer.creditLimit)}</span>
+        <span className="font-semibold">Balance owed: {fmt(customer.balance)} {companyInfo.currency}</span>
+        {canReceive && customer.balance > 0 && <Btn t={t} variant="primary" icon={Wallet} onClick={() => openPay('account')}>Receive payment</Btn>}
+      </div>
+      {payFor && (
+        <div className="p-3 mb-3 rounded-md flex flex-col gap-2" style={{ background: t.surfaceAlt, border: `1px solid ${t.accent}` }}>
+          <div className="text-sm font-medium">{payFor === 'account' ? 'Payment on account (applied to the oldest unpaid invoices first)' : `Payment for ${payFor.invoice_no} — still owed ${fmt(dueOf(payFor))}`}</div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field t={t} label="Amount received"><TInput t={t} type="number" inputMode="numeric" autoFocus value={amount} onChange={e => setAmount(e.target.value)} /></Field>
+            <Field t={t} label="Method"><TSelect t={t} value={method} onChange={e => setMethod(e.target.value)}><option>Cash</option><option>Mobile Money</option><option>Card</option></TSelect></Field>
+          </div>
+          <TxnDateField t={t} label="Payment date" value={payDate} onChange={setPayDate} />
+          {payFor !== 'account' && <Field t={t} label="Note (optional)"><TInput t={t} value={note} onChange={e => setNote(e.target.value)} placeholder="e.g. promised the rest on Friday" /></Field>}
+          <div className="flex gap-2 justify-end">
+            <Btn t={t} variant="secondary" onClick={() => setPayFor(null)}>Cancel</Btn>
+            <Btn t={t} variant="primary" onClick={submitPay} disabled={saving}>{saving ? 'Saving…' : 'Save payment'}</Btn>
+          </div>
+        </div>
+      )}
+      {canEditStatement && <p className="text-xs mb-2" style={{ color: t.textFaint }}>As {role}, you can also correct an invoice's status. Quantities and amounts stay locked to protect the stock ledger.</p>}
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['Invoice', 'Date', 'Total', 'Paid', 'Still owed', 'Status', ''].map(h => <th key={h} className="text-left px-3 py-2 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
+          <tbody>
+            {sales.map(s => (
+              <tr key={s.id} style={{ borderBottom: `1px solid ${t.border}` }}>
+                <td className="px-3 py-2" style={{ fontFamily: "'JetBrains Mono',monospace" }}>{s.invoice_no}</td>
+                <td className="px-3 py-2 text-xs">{String(s.transaction_date || s.created_at).slice(0, 10)}</td>
+                <td className="px-3 py-2">{fmt(s.total)}</td>
+                <td className="px-3 py-2">{s.status === 'Paid' ? fmt(s.total) : fmt(s.amount_paid)}</td>
+                <td className="px-3 py-2" style={{ color: dueOf(s) > 0 ? t.warning : t.textFaint }}>{dueOf(s) > 0 ? fmt(dueOf(s)) : '—'}</td>
+                <td className="px-3 py-2"><Badge t={t} tone={s.status === 'Paid' ? 'success' : 'warning'}>{s.status}</Badge></td>
+                <td className="px-3 py-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {canReceive && dueOf(s) > 0 && <Btn t={t} variant="primary" onClick={() => openPay(s)}>Record payment</Btn>}
+                    {canEditStatement && ['Credit', 'Partially Paid'].includes(s.status) && <Btn t={t} variant="secondary" onClick={async () => { await setSaleStatus({ ...s, id: s.id, invoiceNo: s.invoice_no }, 'Paid'); load(); }} disabled={correctingStatus}>Mark fully paid</Btn>}
+                    {canEditStatement && s.status === 'Paid' && Number(s.amount_paid) === 0 && <Btn t={t} variant="secondary" onClick={async () => { await setSaleStatus({ ...s, id: s.id, invoiceNo: s.invoice_no }, 'Credit'); load(); }} disabled={correctingStatus}>Mark Credit</Btn>}
+                  </div>
+                </td>
+              </tr>
+            ))}
+            {data && sales.length === 0 && <tr><td colSpan={7} className="px-3 py-6 text-center text-sm" style={{ color: t.textFaint }}>No transactions yet.</td></tr>}
+            {!data && <tr><td colSpan={7} className="px-3 py-6 text-center text-sm" style={{ color: t.textFaint }}>Loading…</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      {(data?.payments?.length > 0) && (
+        <div className="mt-4">
+          <div className="text-xs font-medium mb-1" style={{ color: t.textMuted }}>Payments received</div>
+          {data.payments.slice().reverse().map(p => (
+            <div key={p.id} className="flex justify-between text-xs py-1" style={{ borderBottom: `1px solid ${t.border}` }}>
+              <span>{String(p.transaction_date || p.created_at).slice(0, 10)} · {p.invoice_no} · {p.method}{p.note ? ` · ${p.note}` : ''}</span><b>{fmt(p.amount)}</b>
+            </div>
+          ))}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+/** Read-only list of products (same part number), customers and suppliers (same name) that appear more than once. */
+function DuplicatesModal({ t, onClose }) {
+  const [d, setD] = useState(null);
+  useEffect(() => { api.listDuplicates().then(setD).catch(() => setD({ products: [], customers: [], suppliers: [], error: true })); }, []);
+  const group = (rows) => rows.reduce((m, r) => { (m[r.key] = m[r.key] || []).push(r); return m; }, {});
+  const none = d && !d.products.length && !d.customers.length && !d.suppliers.length;
+  return (
+    <Modal t={t} title="Duplicate check" onClose={onClose} wide>
+      {!d && <p className="text-sm" style={{ color: t.textFaint }}>Checking…</p>}
+      {d?.error && <p className="text-sm" style={{ color: t.danger }}>Could not run the check (your role may not have access).</p>}
+      {none && <p className="text-sm" style={{ color: t.success }}>No duplicates found.</p>}
+      {d && d.products.length > 0 && <div className="mb-4"><div className="text-sm font-semibold mb-1">Products sharing a part number</div>
+        {Object.entries(group(d.products)).map(([k, rows]) => (
+          <div key={k} className="p-2 mb-2 rounded-md text-xs" style={{ background: t.surfaceAlt }}>
+            {rows.map(r => <div key={r.id}><b>{r.part_number}</b> · {r.name} · {r.sku} · {r.stock_qty} in stock{!r.active && <span style={{ color: t.danger }}> · deactivated</span>}</div>)}
+          </div>))}
+      </div>}
+      {d && d.customers.length > 0 && <div className="mb-4"><div className="text-sm font-semibold mb-1">Customers with the same name</div>
+        {Object.entries(group(d.customers)).map(([k, rows]) => (
+          <div key={k} className="p-2 mb-2 rounded-md text-xs" style={{ background: t.surfaceAlt }}>
+            {rows.map(r => <div key={r.id}><b>{r.name}</b> · {r.customer_code} · {r.phone || 'no phone'} · owes {fmt(r.balance)}{!r.is_active && ' · inactive'}</div>)}
+          </div>))}
+      </div>}
+      {d && d.suppliers.length > 0 && <div className="mb-2"><div className="text-sm font-semibold mb-1">Suppliers with the same name</div>
+        {Object.entries(group(d.suppliers)).map(([k, rows]) => (
+          <div key={k} className="p-2 mb-2 rounded-md text-xs" style={{ background: t.surfaceAlt }}>
+            {rows.map(r => <div key={r.id}><b>{r.name}</b> · {r.supplier_code} · owed {fmt(r.balance)}{!r.is_active && ' · inactive'}</div>)}
+          </div>))}
+      </div>}
+      <p className="text-xs" style={{ color: t.textFaint }}>This list only shows duplicates — nothing is merged or deleted. New duplicates can no longer be created.</p>
+    </Modal>
   );
 }
 
@@ -2870,11 +3643,15 @@ function Suppliers({ t, suppliers, refetchSuppliers, purchaseOrders, companyInfo
   const [editingSupplier, setEditingSupplier] = useState(null);
   const [form, setForm] = useState({ name: '', phone: '', email: '' });
   const canManage = !!currentUser?.isOwner || role === 'Manager';
+  const txn = useContext(TxnCtx);
+  const [payDate, setPayDate] = useState('');
+  const idem = useIdem();
 
   const recordPayment = async () => {
     if (amount <= 0 || amount > payFor.balance) { notify('Enter a valid amount up to the outstanding balance.', 'error'); return; }
     try {
-      await api.paySupplier(payFor.id, { amount });
+      await api.paySupplier(payFor.id, { amount, ...txnBody(txn, payDate) }, idem.key());
+      idem.reset(); setPayDate('');
       await refetchSuppliers();
       logAudit({ action: `Recorded payment of ${amount} to ${payFor.name}`, module: 'Suppliers', before: `Balance: ${payFor.balance}`, after: `Balance: ${payFor.balance - amount}` });
       notify(`Payment of ${money(amount, companyInfo.currency)} recorded for ${payFor.name}.`);
@@ -2963,6 +3740,7 @@ function Suppliers({ t, suppliers, refetchSuppliers, purchaseOrders, companyInfo
           </>}>
           <p className="text-sm mb-3" style={{ color: t.textMuted }}>Outstanding balance: {fmt(payFor.balance)} {companyInfo.currency}</p>
           <Field t={t} label="Payment Amount"><TInput t={t} type="number" value={amount} onChange={e => setAmount(+e.target.value)} /></Field>
+          <div className="mt-3"><TxnDateField t={t} label="Payment date" value={payDate} onChange={setPayDate} /></div>
         </Modal>
       )}
       {(modal || editingSupplier) && (
@@ -2986,6 +3764,9 @@ function Suppliers({ t, suppliers, refetchSuppliers, purchaseOrders, companyInfo
 function ReturnsModule({ t, products, refetchProducts, refetchMovements, sales, customers, refetchCustomers, suppliers, refetchSuppliers, returns, refetchReturns, companyInfo, notify, logAudit }) {
   const [tab, setTab] = useState('customer');
   const [submitting, setSubmitting] = useState(false);
+  const txn = useContext(TxnCtx);
+  const [retDate, setRetDate] = useState('');
+  const idem = useIdem();
   const [form, setForm] = useState({ productId: products[0]?.id, qty: 1, reason: '', condition: 'Resellable', customerId: customers[0]?.id, supplierId: suppliers[0]?.id, custLocation: 'shop', suppLocation: 'warehouse' });
 
   const submitReturn = async () => {
@@ -2999,7 +3780,9 @@ function ReturnsModule({ t, products, refetchProducts, refetchMovements, sales, 
         customerId: tab === 'customer' ? +form.customerId : undefined,
         supplierId: tab === 'supplier' ? +form.supplierId : undefined,
         location: tab === 'customer' ? form.custLocation : form.suppLocation, // where the goods go back to / leave from
-      });
+        ...txnBody(txn, retDate),
+      }, idem.key());
+      idem.reset(); setRetDate('');
       await Promise.all([refetchProducts(), refetchReturns(), refetchMovements(), tab === 'customer' ? refetchCustomers() : refetchSuppliers()]);
       logAudit({ action: `Processed ${tab} return ${created.ref_no}`, module: 'Returns', before: '-', after: `Qty: ${form.qty}` });
       notify(`${tab === 'customer' ? 'Customer' : 'Supplier'} return ${created.ref_no} processed.`);
@@ -3021,12 +3804,9 @@ function ReturnsModule({ t, products, refetchProducts, refetchMovements, sales, 
       </div>
       <Card t={t} className="p-4">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
-          <Field t={t} label="Product"><TSelect t={t} value={form.productId} onChange={e => setForm(f => ({ ...f, productId: e.target.value }))}>{products.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</TSelect></Field>
-          <Field t={t} label={tab === 'customer' ? 'Customer' : 'Supplier'}>
-            <TSelect t={t} value={tab === 'customer' ? form.customerId : form.supplierId} onChange={e => setForm(f => ({ ...f, [tab === 'customer' ? 'customerId' : 'supplierId']: e.target.value }))}>
-              {(tab === 'customer' ? customers : suppliers).map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
-            </TSelect>
-          </Field>
+          <SearchSelect t={t} label="Product" options={productOptions(products)} value={form.productId} placeholder="Type part number or name…" onChange={v => setForm(f => ({ ...f, productId: v }))} />
+          <SearchSelect t={t} label={tab === 'customer' ? 'Customer' : 'Supplier'} placeholder="Type a name…" options={(tab === 'customer' ? customers : suppliers).map(x => ({ id: x.id, label: x.name, sub: x.phone }))}
+            value={tab === 'customer' ? form.customerId : form.supplierId} onChange={v => setForm(f => ({ ...f, [tab === 'customer' ? 'customerId' : 'supplierId']: v }))} />
           <Field t={t} label="Quantity"><TInput t={t} type="number" value={form.qty} onChange={e => setForm(f => ({ ...f, qty: +e.target.value }))} /></Field>
           <Field t={t} label="Condition"><TSelect t={t} value={form.condition} onChange={e => setForm(f => ({ ...f, condition: e.target.value }))}><option>Resellable</option><option>Damaged</option></TSelect></Field>
           <Field t={t} label={tab === 'customer' ? 'Resellable goods go back to' : 'Goods are taken from'}>
@@ -3035,6 +3815,7 @@ function ReturnsModule({ t, products, refetchProducts, refetchMovements, sales, 
             </TSelect>
           </Field>
         </div>
+        <div className="mt-3"><TxnDateField t={t} label="Return date" value={retDate} onChange={setRetDate} /></div>
         <div className="mt-3"><Field t={t} label="Reason"><TInput t={t} value={form.reason} onChange={e => setForm(f => ({ ...f, reason: e.target.value }))} placeholder="e.g. Wrong part ordered, defective unit…" /></Field></div>
         <div className="mt-3 flex justify-end"><Btn t={t} variant="primary" onClick={submitReturn}>Process {tab === 'customer' ? 'Customer' : 'Supplier'} Return</Btn></div>
       </Card>
@@ -3051,7 +3832,7 @@ function ReturnsModule({ t, products, refetchProducts, refetchMovements, sales, 
                 <td className="px-4 py-3">{r.qty}</td>
                 <td className="px-4 py-3">{r.condition}</td>
                 <td className="px-4 py-3 text-xs">{r.reason}</td>
-                <td className="px-4 py-3 text-xs">{r.date}</td>
+                <td className="px-4 py-3 text-xs"><DateCell t={t} r={r} /></td>
               </tr>
             ))}
             {returns.length === 0 && <tr><td colSpan={8} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No returns processed yet.</td></tr>}
@@ -3096,58 +3877,58 @@ function Reports({ t, products, sales, purchaseOrders, customers, suppliers, mov
 
       <Card t={t} className="p-4">
         {active === 'inventory' && (
-          <ReportTable t={t} title="Inventory Valuation"
+          <ReportTable t={t} notify={notify} title="Inventory Valuation"
             head={['SKU', 'Name', 'Category', 'Stock', 'Cost Price', 'Value']}
             rows={products.map(p => [p.sku, p.name, p.category, p.stockQty, fmt(p.costPrice), fmt(p.stockQty * p.costPrice)])}
             footer={`Total Inventory Value: ${money(products.reduce((s, p) => s + p.stockQty * p.costPrice, 0), companyInfo.currency)}`} />
         )}
         {active === 'movement' && (
-          <ReportTable t={t} title="Stock Movement Ledger"
+          <ReportTable t={t} notify={notify} title="Stock Movement Ledger"
             head={['Date', 'Product', 'Type', 'Qty Change', 'Balance After', 'Reference']}
             rows={movements.slice(0, 40).map(m => [m.date, products.find(p => p.id === m.productId)?.name, m.type, m.qtyChange, m.balanceAfter, m.reference])} />
         )}
         {active === 'lowstock' && (
-          <ReportTable t={t} title="Low Stock Report"
+          <ReportTable t={t} notify={notify} title="Low Stock Report"
             head={['SKU', 'Name', 'Stock', 'Reorder Level', 'Location']}
             rows={products.filter(p => p.stockQty <= p.reorderLevel).map(p => [p.sku, p.name, p.stockQty, p.reorderLevel, [p.rack, p.shelfBin].filter(Boolean).join(' - ') || '—'])} />
         )}
         {active === 'sales' && (
-          <ReportTable t={t} title="Sales Report"
+          <ReportTable t={t} notify={notify} title="Sales Report"
             head={['Invoice', 'Date', 'Customer', 'Total', 'Status']}
             rows={sales.map(s => [s.invoiceNo, s.date, s.customerName, fmt(s.total), s.status])}
             footer={`Total Revenue: ${money(sales.reduce((s, x) => s + x.total, 0), companyInfo.currency)}`} />
         )}
         {active === 'profit' && (
-          <ReportTable t={t} title="Profit & Loss"
+          <ReportTable t={t} notify={notify} title="Profit & Loss"
             head={['Invoice', 'Revenue', 'COGS', 'Gross Profit']}
             rows={sales.map(s => { const cogs = s.items.reduce((a, i) => a + (i.cost || 0) * i.qty, 0); return [s.invoiceNo, fmt(s.total), fmt(cogs), fmt(s.total - cogs)]; })}
             footer={`Gross Profit: ${money(sales.reduce((s, x) => s + (x.total - x.items.reduce((a, i) => a + (i.cost || 0) * i.qty, 0)), 0), companyInfo.currency)}`} />
         )}
         {active === 'purchases' && (
-          <ReportTable t={t} title="Purchases Report"
+          <ReportTable t={t} notify={notify} title="Purchases Report"
             head={['PO #', 'Supplier', 'Date', 'Total', 'Status']}
             rows={purchaseOrders.map(p => [p.poNo, p.supplierName, (p.createdAt || '').slice(0, 10), fmt(p.total), p.status])} />
         )}
         {active === 'customers' && (
-          <ReportTable t={t} title="Customer Balances"
+          <ReportTable t={t} notify={notify} title="Customer Balances"
             head={['Customer', 'Credit Limit', 'Balance']}
             rows={customers.map(c => [c.name, c.creditLimit ? fmt(c.creditLimit) : '—', fmt(c.balance)])}
             footer={`Total Receivables: ${money(customers.reduce((s, c) => s + c.balance, 0), companyInfo.currency)}`} />
         )}
         {active === 'suppliers' && (
-          <ReportTable t={t} title="Supplier Balances"
+          <ReportTable t={t} notify={notify} title="Supplier Balances"
             head={['Supplier', 'Balance Owed']}
             rows={suppliers.map(s => [s.name, fmt(s.balance)])}
             footer={`Total Payables: ${money(suppliers.reduce((s, x) => s + x.balance, 0), companyInfo.currency)}`} />
         )}
         {active === 'returns' && (
-          <ReportTable t={t} title="Returns Report"
+          <ReportTable t={t} notify={notify} title="Returns Report"
             head={['Ref #', 'Type', 'Product', 'Qty', 'Party', 'Condition', 'Reason', 'Date']}
             rows={returns.map(r => [r.refNo, r.type, r.productName, r.qty, r.partyName, r.condition, r.reason, r.date])}
             footer={`Total Returns: ${returns.length} (${returns.filter(r => r.type === 'Customer').length} customer, ${returns.filter(r => r.type === 'Supplier').length} supplier)`} />
         )}
         {active === 'movers' && (
-          <ReportTable t={t} title="Fast / Slow Moving Products (by stock turnover proxy)"
+          <ReportTable t={t} notify={notify} title="Fast / Slow Moving Products (by stock turnover proxy)"
             head={['Name', 'Stock', 'Reorder Level', 'Movement']}
             rows={products.map(p => [p.name, p.stockQty, p.reorderLevel, p.stockQty <= p.reorderLevel ? 'Fast-moving (reorder soon)' : 'Normal'])} />
         )}
@@ -3156,13 +3937,14 @@ function Reports({ t, products, sales, purchaseOrders, customers, suppliers, mov
   );
 }
 
-function ReportTable({ t, title, head, rows, footer }) {
-  const exportCSV = () => downloadCSV(`${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.csv`, [head, ...rows]);
+function ReportTable({ t, title, head, rows, footer, notify }) {
+  const [busy, setBusy] = useState(false);
+  const exportCSV = async () => { setBusy(true); await exportTablePdf({ title, head, rows, footer }, notify); setBusy(false); };
   return (
     <div>
       <div className="flex items-center justify-between mb-3">
         <h3 className="font-semibold text-sm" style={{ fontFamily: "'Space Grotesk',sans-serif" }}>{title}</h3>
-        <Btn t={t} variant="secondary" icon={Download} onClick={exportCSV} disabled={rows.length === 0}>Export CSV</Btn>
+        <Btn t={t} variant="secondary" icon={Download} onClick={exportCSV} disabled={rows.length === 0 || busy}>{busy ? 'Preparing…' : 'Export PDF'}</Btn>
       </div>
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
@@ -3222,6 +4004,14 @@ function UsersSecurity({ t, users, refetchUsers, permissions, setPermissions, au
     });
   };
 
+  const toggleBackdate = async (u) => {
+    try {
+      await api.setUserBackdate(u.id, !u.canBackdate);
+      await refetchUsers();
+      notify(`${u.name} ${u.canBackdate ? 'can no longer' : 'can now'} enter backdated transactions.`);
+    } catch (err) { notify(err.message, 'error'); }
+  };
+
   const toggleStatus = async (u) => {
     if (!isOwner) return;
     if (u.isOwner) { notify('The owner account cannot be deactivated.', 'error'); return; }
@@ -3275,7 +4065,7 @@ function UsersSecurity({ t, users, refetchUsers, permissions, setPermissions, au
 
       <Card t={t} className="overflow-x-auto">
         <table className="w-full text-sm">
-          <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['Name', 'Email', 'Role', 'Status', 'Last Login', ''].map(h => <th key={h} className="text-left px-4 py-3 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
+          <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['Name', 'Email', 'Role', 'Status', 'Backdating', 'Last Login', ''].map(h => <th key={h} className="text-left px-4 py-3 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
           <tbody>
             {users.map(u => (
               <tr key={u.id} style={{ borderBottom: `1px solid ${t.border}` }}>
@@ -3286,6 +4076,12 @@ function UsersSecurity({ t, users, refetchUsers, permissions, setPermissions, au
                   {isOwner && !u.isOwner
                     ? <button onClick={() => toggleStatus(u)}><Badge t={t} tone={u.status === 'Active' ? 'success' : 'muted'}>{u.status}</Badge></button>
                     : <Badge t={t} tone={u.status === 'Active' ? 'success' : 'muted'}>{u.status}</Badge>}
+                </td>
+                <td className="px-4 py-3 text-xs">
+                  {u.isOwner ? <Badge t={t} tone="muted">Always</Badge>
+                    : currentUser?.role === 'Admin'
+                      ? <label className="flex items-center gap-1.5 cursor-pointer" title="Allow this person to enter transactions dated before today. Every backdated entry is recorded in the audit trail."><input type="checkbox" checked={!!u.canBackdate} onChange={() => toggleBackdate(u)} />{u.canBackdate ? 'Allowed' : 'Not allowed'}</label>
+                      : <Badge t={t} tone={u.canBackdate ? 'warning' : 'muted'}>{u.canBackdate ? 'Allowed' : 'No'}</Badge>}
                 </td>
                 <td className="px-4 py-3 text-xs">{u.lastLogin}</td>
                 <td className="px-4 py-3">{isOwner && <button onClick={() => setEditingUser(u)}><Pencil size={14} style={{ color: t.textFaint }} /></button>}</td>
@@ -3376,6 +4172,36 @@ function UserEditModal({ t, user, onClose, onSave, validRoles, saving }) {
 }
 
 /* ============================== SETTINGS ============================== */
+function PeriodLockCard({ t, notify }) {
+  const ctx = useContext(TxnCtx);
+  const [value, setValue] = useState(ctx.closedThrough || '');
+  const [saving, setSaving] = useState(false);
+  useEffect(() => setValue(ctx.closedThrough || ''), [ctx.closedThrough]);
+  const save = async (v) => {
+    setSaving(true);
+    try { await api.setPeriodLock(v || null); await ctx.refresh(); notify(v ? `Books are now closed up to ${v}. Nothing can be dated on or before that day.` : 'All periods are open again.'); }
+    catch (err) { notify(err.message, 'error'); }
+    finally { setSaving(false); }
+  };
+  return (
+    <Card t={t} className="p-5 flex flex-col gap-3">
+      <div>
+        <h3 className="font-semibold text-sm" style={{ fontFamily: "'Space Grotesk',sans-serif" }}>Closed accounting period</h3>
+        <p className="text-xs mt-1" style={{ color: t.textFaint }}>After you close your books for a period (for example once a month has been reported), nobody — including you — can record anything dated on or before the closing day. This does not change any existing record.</p>
+      </div>
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="flex flex-col gap-1">
+          <label className="text-xs font-medium" style={{ color: t.textMuted }}>Books closed up to (and including)</label>
+          <input type="date" value={value} max={bizToday()} onChange={e => setValue(e.target.value)} className="px-3 py-2 rounded-md text-sm outline-none" style={{ background: t.surfaceAlt, border: `1px solid ${t.border}`, color: t.text }} />
+        </div>
+        <Btn t={t} variant="primary" disabled={saving || !value || value === (ctx.closedThrough || '')} onClick={() => save(value)}>Save</Btn>
+        {ctx.closedThrough && <Btn t={t} variant="secondary" disabled={saving} onClick={() => save(null)}>Re-open all periods</Btn>}
+      </div>
+      <div className="text-xs" style={{ color: t.textMuted }}>{ctx.closedThrough ? `Currently closed through ${ctx.closedThrough}.` : 'No period is closed at the moment.'}</div>
+    </Card>
+  );
+}
+
 function SettingsPage({ t, companyInfo, setCompanyInfo, notify, role, logout, setConfirm, currentUser }) {
   const [form, setForm] = useState(companyInfo);
   const [saving, setSaving] = useState(false);
@@ -3619,6 +4445,8 @@ function SettingsPage({ t, companyInfo, setCompanyInfo, notify, role, logout, se
         </div>
       </Card>
 
+      {isOwner && <PeriodLockCard t={t} notify={notify} />}
+
       {isOwner && (
         <Card t={t} className="p-5 flex flex-col gap-3">
           <div className="flex items-center justify-between flex-wrap gap-2">
@@ -3777,25 +4605,16 @@ function WarehouseShop({ t, products, refetchProducts, refetchMovements, role, n
   };
 
   const q = search.trim().toLowerCase();
-  const match = (p) => !q || p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || (p.partNumber || '').toLowerCase().includes(q);
+  const match = (p) => productMatches(p, search);
   const shopStatus = (p) => (p.shopQty === 0 ? 'out' : p.shopQty <= p.reorderLevel ? 'low' : 'ok');
 
-  const dispatch = (tr) => setConfirm({
-    title: `Dispatch ${tr.transfer_no}?`,
-    message: `This removes the listed products from the ${tr.from_location} now. They stay "in transit" — not sellable anywhere — until the ${tr.to_location} confirms receipt.`,
-    confirmLabel: 'Dispatch',
-    onConfirm: () => run(async () => { await api.dispatchTransfer(tr.id); logAudit({ action: `Dispatched ${tr.transfer_no}`, module: 'Stock Transfers', before: '-', after: `${tr.from_location} → ${tr.to_location}` }); }, `${tr.transfer_no} dispatched.`),
-  });
+  const [dateAction, setDateAction] = useState(null); // { kind: 'dispatch' | 'resolve', tr }
+  const dispatch = (tr) => setDateAction({ kind: 'dispatch', tr });
   const cancel = (tr) => setConfirm({
     title: `Cancel ${tr.transfer_no}?`, message: 'No stock has moved yet, so nothing needs undoing. This transfer will be marked cancelled.', confirmLabel: 'Cancel transfer',
     onConfirm: () => run(() => api.cancelTransfer(tr.id), `${tr.transfer_no} cancelled.`),
   });
-  const resolve = (tr) => setConfirm({
-    title: `Resolve shortfall on ${tr.transfer_no}?`,
-    message: `The units that did not arrive will be put back in the ${tr.from_location}. If they are genuinely lost or damaged, record that afterwards with a stock adjustment.`,
-    confirmLabel: 'Return to ' + tr.from_location,
-    onConfirm: () => run(() => api.resolveTransfer(tr.id, 'Shortfall returned to source'), `Shortfall on ${tr.transfer_no} returned to the ${tr.from_location}.`),
-  });
+  const resolve = (tr) => setDateAction({ kind: 'resolve', tr });
 
   const TABS = [{ id: 'overview', label: 'Overview' }, { id: 'warehouse', label: 'Warehouse' }, { id: 'shop', label: 'Shop' }, { id: 'transfers', label: `Transfers${overview && overview.pendingTransfers + overview.inTransitTransfers + overview.discrepancyTransfers > 0 ? ` (${overview.pendingTransfers + overview.inTransitTransfers + overview.discrepancyTransfers})` : ''}` }];
 
@@ -3806,7 +4625,7 @@ function WarehouseShop({ t, products, refetchProducts, refetchMovements, role, n
         <tbody>
           {rows.map(m => (
             <tr key={m.id} style={{ borderBottom: `1px solid ${t.border}` }}>
-              <td className="px-4 py-2.5 text-xs">{m.date}</td>
+              <td className="px-4 py-2.5 text-xs"><DateCell t={t} r={m} /></td>
               <td className="px-4 py-2.5">{m.productName}</td>
               <td className="px-4 py-2.5"><Badge t={t} tone={m.type === 'Transfer-In' ? 'success' : m.type === 'Transfer-Out' ? 'steel' : 'muted'}>{m.type}</Badge></td>
               <td className="px-4 py-2.5 font-medium" style={{ color: m.qtyChange > 0 ? t.success : t.danger }}>{m.qtyChange > 0 ? '+' : ''}{m.qtyChange}</td>
@@ -3993,25 +4812,42 @@ function WarehouseShop({ t, products, refetchProducts, refetchMovements, role, n
       )}
 
       {newOpen && <NewTransferModal t={t} products={products} preset={newPreset} busy={busy} onClose={() => setNewOpen(false)}
-        onSubmit={async (payload, dispatchNow) => {
+        onSubmit={async (payload, dispatchNow, dateBody, idemKey) => {
           let created = null;
           const ok = await run(async () => {
-            const res = await api.createTransfer(payload);
+            const res = await api.createTransfer({ ...payload, ...dateBody }, idemKey);
             created = res.transfer;
             logAudit({ action: `Created transfer ${created.transfer_no}`, module: 'Stock Transfers', before: '-', after: `${payload.fromLocation} → ${payload.toLocation}` });
-            if (dispatchNow) await api.dispatchTransfer(created.id);
+            if (dispatchNow) await api.dispatchTransfer(created.id, dateBody);
           }, dispatchNow ? 'Transfer created and dispatched.' : 'Transfer created. Dispatch it when the goods leave.');
           if (ok) { setNewOpen(false); setTab('transfers'); }
         }} />}
 
       {receiving && <ReceiveTransferModal t={t} transfer={receiving} busy={busy} onClose={() => setReceiving(null)}
-        onSubmit={async (lines) => {
+        onSubmit={async (lines, dateBody, idemKey) => {
           const ok = await run(async () => {
-            await api.receiveTransfer(receiving.id, lines);
+            await api.receiveTransfer(receiving.id, lines, dateBody, idemKey);
             logAudit({ action: `Received ${receiving.transfer_no}`, module: 'Stock Transfers', before: '-', after: lines.map(l => l.qtyReceived).join(', ') });
           }, `${receiving.transfer_no} received.`);
           if (ok) setReceiving(null);
         }} />}
+
+      {dateAction && (() => {
+        const { kind, tr } = dateAction;
+        const isD = kind === 'dispatch';
+        return <DateActionModal t={t} busy={busy} onClose={() => setDateAction(null)}
+          title={isD ? `Dispatch ${tr.transfer_no}?` : `Resolve shortfall on ${tr.transfer_no}?`}
+          message={isD ? `This removes the listed products from the ${tr.from_location} now. They stay "in transit" — not sellable anywhere — until the ${tr.to_location} confirms receipt.`
+            : `The units that did not arrive will be put back in the ${tr.from_location}. If they are genuinely lost or damaged, record that afterwards with a stock adjustment.`}
+          dateLabel={isD ? 'Dispatch date' : 'Resolution date'}
+          confirmLabel={isD ? 'Dispatch' : `Return to ${tr.from_location}`}
+          onConfirm={async (dateBody, key) => {
+            const ok = isD
+              ? await run(async () => { await api.dispatchTransfer(tr.id, dateBody, key); logAudit({ action: `Dispatched ${tr.transfer_no}`, module: 'Stock Transfers', before: '-', after: `${tr.from_location} → ${tr.to_location}` }); }, `${tr.transfer_no} dispatched.`)
+              : await run(() => api.resolveTransfer(tr.id, 'Shortfall returned to source', dateBody, key), `Shortfall on ${tr.transfer_no} returned to the ${tr.from_location}.`);
+            if (ok) setDateAction(null);
+          }} />;
+      })()}
 
       {detail && <TransferDetailModal t={t} transfer={transfers.find(x => x.id === detail.id) || detail} onClose={() => setDetail(null)} />}
 
@@ -4034,6 +4870,9 @@ function NewTransferModal({ t, products, preset, busy, onClose, onSubmit }) {
   const [lines, setLines] = useState(() => (preset ? [{ productId: preset, qty: 1 }] : [{ productId: '', qty: 1 }]));
   const [notes, setNotes] = useState('');
   const [dispatchNow, setDispatchNow] = useState(false);
+  const txn = useContext(TxnCtx);
+  const [trDate, setTrDate] = useState('');
+  const idem = useIdem();
   const available = products.filter(p => qtyAt(p, from) > 0);
   const setLine = (i, patch) => setLines(ls => ls.map((l, idx) => (idx === i ? { ...l, ...patch } : l)));
   const problems = [];
@@ -4050,7 +4889,7 @@ function NewTransferModal({ t, products, preset, busy, onClose, onSubmit }) {
       footer={<>
         <Btn t={t} variant="secondary" onClick={onClose}>Close</Btn>
         <Btn t={t} variant="primary" disabled={busy || problems.length > 0}
-          onClick={() => onSubmit({ fromLocation: from, toLocation: to, notes: notes || undefined, items: lines.map(l => ({ productId: +l.productId, qty: +l.qty })) }, dispatchNow)}>
+          onClick={() => onSubmit({ fromLocation: from, toLocation: to, notes: notes || undefined, items: lines.map(l => ({ productId: +l.productId, qty: +l.qty })) }, dispatchNow, txnBody(txn, trDate), idem.key())}>
           {busy ? 'Working…' : dispatchNow ? 'Create & Dispatch' : 'Create Transfer'}
         </Btn>
       </>}>
@@ -4068,12 +4907,8 @@ function NewTransferModal({ t, products, preset, busy, onClose, onSubmit }) {
           return (
             <div key={i} className="grid grid-cols-12 gap-2 items-end">
               <div className="col-span-7">
-                <Field t={t} label={i === 0 ? 'Product' : ''}>
-                  <TSelect t={t} value={l.productId} onChange={e => setLine(i, { productId: e.target.value })}>
-                    <option value="">Select a product…</option>
-                    {available.map(x => <option key={x.id} value={x.id}>{x.name} ({x.sku}) — {qtyAt(x, from)} in {from}</option>)}
-                  </TSelect>
-                </Field>
+                <SearchSelect t={t} label={i === 0 ? 'Product' : ''} placeholder="Type part number or name…" emptyText={`No match with stock in the ${from}.`} options={productOptions(available, x => `${qtyAt(x, from)} in ${from}`)}
+                  value={l.productId} onChange={v => setLine(i, { productId: v })} />
               </div>
               <div className="col-span-3">
                 <Field t={t} label={i === 0 ? `Qty${p ? ` (max ${qtyAt(p, from)})` : ''}` : ''}>
@@ -4088,6 +4923,7 @@ function NewTransferModal({ t, products, preset, busy, onClose, onSubmit }) {
         })}
       </div>
       <div className="mt-2"><Btn t={t} variant="ghost" icon={Plus} onClick={() => setLines(ls => [...ls, { productId: '', qty: 1 }])}>Add another product</Btn></div>
+      <div className="mt-4"><TxnDateField t={t} label="Transfer date" value={trDate} onChange={setTrDate} /></div>
       <div className="mt-4"><Field t={t} label="Notes (optional)"><TInput t={t} value={notes} onChange={e => setNotes(e.target.value)} placeholder="e.g. Weekly shop restock" /></Field></div>
       <label className="mt-4 flex items-center gap-2 text-sm" style={{ color: t.textMuted }}>
         <input type="checkbox" checked={dispatchNow} onChange={e => setDispatchNow(e.target.checked)} /> Dispatch immediately (the goods are leaving now)
@@ -4099,7 +4935,26 @@ function NewTransferModal({ t, products, preset, busy, onClose, onSubmit }) {
   );
 }
 
+function DateActionModal({ t, title, message, dateLabel, confirmLabel, busy, onClose, onConfirm }) {
+  const txn = useContext(TxnCtx);
+  const [date, setDate] = useState('');
+  const idem = useIdem();
+  return (
+    <Modal t={t} title={title} onClose={onClose}
+      footer={<>
+        <Btn t={t} variant="secondary" onClick={onClose}>Cancel</Btn>
+        <Btn t={t} variant="primary" disabled={busy} onClick={() => onConfirm(txnBody(txn, date), idem.key())}>{busy ? 'Working…' : confirmLabel}</Btn>
+      </>}>
+      <p className="text-sm mb-3" style={{ color: t.textMuted }}>{message}</p>
+      <TxnDateField t={t} label={dateLabel} value={date} onChange={setDate} />
+    </Modal>
+  );
+}
+
 function ReceiveTransferModal({ t, transfer, busy, onClose, onSubmit }) {
+  const txn = useContext(TxnCtx);
+  const [rcDate, setRcDate] = useState('');
+  const idem = useIdem();
   const [qtys, setQtys] = useState(() => Object.fromEntries(transfer.items.map(i => [i.id, i.qtyDispatched])));
   const shortfall = transfer.items.reduce((s, i) => s + Math.max(i.qtyDispatched - (+qtys[i.id] || 0), 0), 0);
   const invalid = transfer.items.some(i => !Number.isInteger(+qtys[i.id]) || +qtys[i.id] < 0 || +qtys[i.id] > i.qtyDispatched);
@@ -4108,7 +4963,7 @@ function ReceiveTransferModal({ t, transfer, busy, onClose, onSubmit }) {
       footer={<>
         <Btn t={t} variant="secondary" onClick={onClose}>Close</Btn>
         <Btn t={t} variant="primary" disabled={busy || invalid}
-          onClick={() => onSubmit(transfer.items.map(i => ({ itemId: i.id, qtyReceived: +qtys[i.id] })))}>
+          onClick={() => onSubmit(transfer.items.map(i => ({ itemId: i.id, qtyReceived: +qtys[i.id] })), txnBody(txn, rcDate), idem.key())}>
           {busy ? 'Working…' : shortfall > 0 ? 'Confirm receipt (with shortfall)' : 'Confirm receipt'}
         </Btn>
       </>}>
@@ -4125,6 +4980,7 @@ function ReceiveTransferModal({ t, transfer, busy, onClose, onSubmit }) {
           ))}
         </tbody>
       </table>
+      <div className="mt-3"><TxnDateField t={t} label="Date received" value={rcDate} onChange={setRcDate} /></div>
       {shortfall > 0 && !invalid && <p className="mt-3 text-sm" style={{ color: t.warning }}>{shortfall} unit(s) short — this transfer will be marked as having a discrepancy.</p>}
       {invalid && <p className="mt-3 text-sm" style={{ color: t.danger }}>Each quantity must be a whole number from 0 up to what was dispatched.</p>}
     </Modal>
@@ -4207,6 +5063,9 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
   const realCategories = [...new Set([...(categories || []), ...products.map(p => p.category).filter(Boolean)])].sort();
   const [statusFilter, setStatusFilter] = useState('All');
   const [selected, setSelected] = useState(null);
+  const txn = useContext(TxnCtx);
+  const [adjDate, setAdjDate] = useState('');
+  const idem = useIdem();
   const [adjForm, setAdjForm] = useState({ productId: products[0]?.id, direction: 'Increase', qty: 1, reason: '', location: 'shop' });
   const canAdjust = ['Admin', 'Manager', 'Inventory'].includes(role);
 
@@ -4224,7 +5083,7 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
   const filteredProducts = products.filter(p =>
     (categoryFilter === 'All' || p.category === categoryFilter) &&
     (statusFilter === 'All' || productStatus(p) === statusFilter) &&
-    (p.name.toLowerCase().includes(search.toLowerCase()) || p.sku.toLowerCase().includes(search.toLowerCase()) || p.partNumber.toLowerCase().includes(search.toLowerCase()))
+    productMatches(p, search)
   );
 
   const [adjusting, setAdjusting] = useState(false);
@@ -4233,7 +5092,8 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
     const product = products.find(p => p.id === +adjForm.productId);
     setAdjusting(true);
     try {
-      const { product: updated } = await api.adjustStock(product.id, { direction: adjForm.direction, qty: +adjForm.qty, reason: adjForm.reason, location: adjForm.location });
+      const { product: updated } = await api.adjustStock(product.id, { direction: adjForm.direction, qty: +adjForm.qty, reason: adjForm.reason, location: adjForm.location, ...txnBody(txn, adjDate) }, idem.key());
+      idem.reset(); setAdjDate('');
       await Promise.all([refetchProducts(), refetchMovements()]);
       logAudit({ action: `Stock adjustment on ${product.name}: ${adjForm.direction} ${adjForm.qty} — ${adjForm.reason}`, module: 'Inventory Control Center', before: `Stock: ${product.stockQty}`, after: `Stock: ${updated.stock_qty}` });
       notify(`Adjustment recorded for ${product.name}.`);
@@ -4245,8 +5105,8 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
     }
   };
 
-  const exportAllStock = () => downloadCSV('all-stock.csv', [['SKU', 'Name', 'Category', 'Qty', 'Min', 'Max', 'Cost', 'Sell', 'Value', 'Status'], ...filteredProducts.map(p => [p.sku, p.name, p.category, p.stockQty, p.reorderLevel, p.maxStock, p.costPrice, p.sellPrice, p.stockQty * p.costPrice, productStatus(p)])]);
-  const exportValuation = () => downloadCSV('stock-valuation.csv', [['Category', 'Units', 'Value'], ...realCategories.map(c => { const items = products.filter(p => p.category === c); return [c, items.reduce((s, p) => s + p.stockQty, 0), items.reduce((s, p) => s + p.stockQty * p.costPrice, 0)]; })]);
+  const exportAllStock = () => exportTablePdf({ title: 'All Stock', head: ['SKU', 'Part No', 'Name', 'Category', 'Qty', 'Min', 'Max', 'Cost', 'Sell', 'Value', 'Status'], rows: filteredProducts.map(p => [p.sku, p.partNumber, p.name, p.category, p.stockQty, p.reorderLevel, p.maxStock ?? '', fmt(p.costPrice), fmt(p.sellPrice), fmt(p.stockQty * p.costPrice), productStatus(p)]) }, notify);
+  const exportValuation = () => exportTablePdf({ title: 'Stock Valuation by Category', head: ['Category', 'Units', 'Value'], rows: realCategories.map(c => { const items = products.filter(p => p.category === c); return [c, items.reduce((s, p) => s + p.stockQty, 0), fmt(items.reduce((s, p) => s + p.stockQty * p.costPrice, 0))]; }) }, notify);
 
   const stockInRows = movements.filter(m => ['Purchase', 'Return-In'].includes(m.type)).map(m => {
     const product = products.find(p => p.id === m.productId);
@@ -4314,7 +5174,7 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
             </div>
             <TSelect t={t} value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)} style={{ width: 180 }}><option>All</option>{realCategories.map(c => <option key={c}>{c}</option>)}</TSelect>
             <TSelect t={t} value={statusFilter} onChange={e => setStatusFilter(e.target.value)} style={{ width: 160 }}><option>All</option><option>Normal</option><option>Low Stock</option><option>Out of Stock</option><option>Overstock</option></TSelect>
-            <Btn t={t} variant="secondary" icon={Download} onClick={exportAllStock}>Export CSV</Btn>
+            <Btn t={t} variant="secondary" icon={Download} onClick={exportAllStock}>Export PDF</Btn>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -4343,22 +5203,22 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
       )}
 
       {tab === 'stockin' && (
-        <ReportTable t={t} title="Stock Received (Stock-In)" head={['Date', 'Product', 'Qty', 'Supplier', 'Reference', 'Cost', 'User']}
+        <ReportTable t={t} notify={notify} title="Stock Received (Stock-In)" head={['Date', 'Product', 'Qty', 'Supplier', 'Reference', 'Cost', 'User']}
           rows={stockInRows.map(m => [m.date, m.productName, `+${m.qtyChange}`, m.supplier, m.reference, fmt(m.cost || 0), m.user])} />
       )}
 
       {tab === 'stockout' && (
-        <ReportTable t={t} title="Stock Leaving the Business (Stock-Out)" head={['Date', 'Product', 'Qty', 'Customer / Order', 'Reason', 'User']}
+        <ReportTable t={t} notify={notify} title="Stock Leaving the Business (Stock-Out)" head={['Date', 'Product', 'Qty', 'Customer / Order', 'Reason', 'User']}
           rows={stockOutRows.map(m => [m.date, m.productName, Math.abs(m.qtyChange), m.partyLabel, m.reasonLabel, m.user])} />
       )}
 
       {tab === 'low' && (
-        <ReportTable t={t} title="Low Stock — Recommended Reorder" head={['SKU', 'Product', 'Current Qty', 'Min Level', 'Max Level', 'Recommended Reorder Qty']}
+        <ReportTable t={t} notify={notify} title="Low Stock — Recommended Reorder" head={['SKU', 'Product', 'Current Qty', 'Min Level', 'Max Level', 'Recommended Reorder Qty']}
           rows={lowStockItems.map(p => [p.sku, p.name, p.stockQty, p.reorderLevel, p.maxStock, Math.max((p.maxStock || p.reorderLevel * 3) - p.stockQty, p.reorderLevel)])} />
       )}
 
       {tab === 'out' && (
-        <ReportTable t={t} title="Out of Stock Products" head={['SKU', 'Product', 'Category', 'Min Level', 'Location']}
+        <ReportTable t={t} notify={notify} title="Out of Stock Products" head={['SKU', 'Product', 'Category', 'Min Level', 'Location']}
           rows={outOfStockItems.map(p => [p.sku, p.name, p.category, p.reorderLevel, p.location])} />
       )}
 
@@ -4367,7 +5227,7 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
           <h3 className="font-semibold text-sm mb-3" style={{ fontFamily: "'Space Grotesk',sans-serif" }}>New Stock Adjustment</h3>
           {!canAdjust && <p className="text-sm mb-3" style={{ color: t.warning }}>Your role can view adjustments but is not authorized to create them.</p>}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
-            <Field t={t} label="Product"><TSelect t={t} disabled={!canAdjust} value={adjForm.productId} onChange={e => setAdjForm(f => ({ ...f, productId: e.target.value }))}>{products.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</TSelect></Field>
+            <SearchSelect t={t} label="Product" disabled={!canAdjust} options={productOptions(products)} value={adjForm.productId} placeholder="Type part number or name…" onChange={v => setAdjForm(f => ({ ...f, productId: v }))} />
             <Field t={t} label="Direction"><TSelect t={t} disabled={!canAdjust} value={adjForm.direction} onChange={e => setAdjForm(f => ({ ...f, direction: e.target.value, location: e.target.value === 'Increase' && f.location === 'unallocated' ? 'shop' : f.location }))}><option>Increase</option><option>Decrease</option><option>Damage</option></TSelect></Field>
             <Field t={t} label="Quantity"><TInput t={t} disabled={!canAdjust} type="number" value={adjForm.qty} onChange={e => setAdjForm(f => ({ ...f, qty: +e.target.value }))} /></Field>
             <Field t={t} label="Location">
@@ -4378,6 +5238,7 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
             </Field>
             <Btn t={t} variant="primary" disabled={!canAdjust || adjusting} onClick={submitAdjustment}>{adjusting ? 'Applying…' : 'Apply Adjustment'}</Btn>
           </div>
+          <div className="mt-3"><TxnDateField t={t} label="Adjustment date" value={adjDate} onChange={setAdjDate} /></div>
           <div className="mt-3"><Field t={t} label="Reason (mandatory)"><TInput t={t} disabled={!canAdjust} value={adjForm.reason} onChange={e => setAdjForm(f => ({ ...f, reason: e.target.value }))} placeholder="e.g. Physical count correction, warehouse damage…" /></Field></div>
           <div className="mt-5 pt-4" style={{ borderTop: `1px solid ${t.border}` }}>
             <h4 className="text-sm font-semibold mb-2">Adjustment History</h4>
@@ -4386,7 +5247,7 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
               <tbody>
                 {movements.filter(m => m.type.startsWith('Adjustment')).map(m => (
                   <tr key={m.id} style={{ borderBottom: `1px solid ${t.border}` }}>
-                    <td className="px-3 py-2 text-xs">{m.date}</td>
+                    <td className="px-3 py-2 text-xs"><DateCell t={t} r={m} /></td>
                     <td className="px-3 py-2">{products.find(p => p.id === m.productId)?.name}</td>
                     <td className="px-3 py-2" style={{ color: m.qtyChange >= 0 ? t.success : t.danger }}>{m.qtyChange >= 0 ? '+' : ''}{m.qtyChange}</td>
                     <td className="px-3 py-2 text-xs">{m.reference}</td>
@@ -4410,7 +5271,7 @@ function InventoryControlCenter({ t, products, refetchProducts, movements, refet
         <Card t={t} className="p-4">
           <div className="flex items-center justify-between mb-3">
             <h3 className="font-semibold text-sm" style={{ fontFamily: "'Space Grotesk',sans-serif" }}>Stock Valuation by Category</h3>
-            <Btn t={t} variant="secondary" icon={Download} onClick={exportValuation}>Export CSV</Btn>
+            <Btn t={t} variant="secondary" icon={Download} onClick={exportValuation}>Export PDF</Btn>
           </div>
           <table className="w-full text-sm mb-4">
             <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['Category', 'Units', 'Value', '% of Total'].map(h => <th key={h} className="text-left px-3 py-2 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
@@ -4443,7 +5304,7 @@ function ProductMovementHistory({ t, products, movements }) {
     <div>
       <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
         <h3 className="font-semibold text-sm" style={{ fontFamily: "'Space Grotesk',sans-serif" }}>Stock Movement History</h3>
-        <TSelect t={t} value={productId} onChange={e => setProductId(e.target.value)} style={{ width: 240 }}>{products.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</TSelect>
+        <SearchSelect t={t} options={productOptions(products)} value={productId} placeholder="Type part number or name…" onChange={v => setProductId(v)} style={{ width: 260 }} />
       </div>
       <p className="text-xs mb-3" style={{ color: t.textMuted }}>Opening balance → Stock-In → Stock-Out → Returns → Adjustments → Current balance ({product?.stockQty} units)</p>
       <table className="w-full text-sm">
@@ -4451,7 +5312,7 @@ function ProductMovementHistory({ t, products, movements }) {
         <tbody>
           {rows.map(m => (
             <tr key={m.id} style={{ borderBottom: `1px solid ${t.border}` }}>
-              <td className="px-3 py-2 text-xs">{m.date}</td>
+              <td className="px-3 py-2 text-xs"><DateCell t={t} r={m} /></td>
               <td className="px-3 py-2"><Badge t={t} tone={m.qtyChange >= 0 ? 'success' : 'danger'}>{m.type}</Badge></td>
               <td className="px-3 py-2" style={{ color: m.qtyChange >= 0 ? t.success : t.danger }}>{m.qtyChange >= 0 ? '+' : ''}{m.qtyChange}</td>
               <td className="px-3 py-2 font-medium">{m.running}</td>
@@ -4632,10 +5493,8 @@ function StockManagement({ t, products, setProducts, movements, addMovement, com
     }
   };
 
-  const exportCSV = () => downloadCSV('stock-management.csv', [
-    ['Product ID', 'Name', 'Category', 'Qty', 'Opening Stock', 'Stock In', 'Stock Out', 'Cost Price', 'Selling Price', 'Cost of Sales', 'Total Sales', 'Gross Profit', 'Closing Stock'],
-    ...rows.map(r => [r.product.sku, r.product.name, r.product.category, r.product.stockQty, r.openingStock, r.stockIn, r.stockOut, r.product.costPrice, r.product.sellPrice, r.costOfSales, r.totalSales, r.grossProfit, r.closingStock]),
-  ]);
+  const exportCSV = () => exportTablePdf({ title: 'Stock Management', head: ['SKU', 'Name', 'Category', 'Qty', 'Opening', 'In', 'Out', 'Cost', 'Sell', 'Cost of Sales', 'Total Sales', 'Gross Profit', 'Closing'],
+    rows: rows.map(r => [r.product.sku, r.product.name, r.product.category, r.product.stockQty, r.openingStock, r.stockIn, r.stockOut, fmt(r.product.costPrice), fmt(r.product.sellPrice), fmt(r.costOfSales), fmt(r.totalSales), fmt(r.grossProfit), r.closingStock]) }, notify);
 
   return (
     <div className="flex flex-col gap-4">
@@ -4644,7 +5503,7 @@ function StockManagement({ t, products, setProducts, movements, addMovement, com
           <h1 className="text-xl font-semibold" style={{ fontFamily: "'Space Grotesk',sans-serif" }}>Stock Management</h1>
           <p className="text-sm" style={{ color: t.textMuted }}>Opening, movement, and closing stock reconciled from the real stock ledger for the selected period.</p>
         </div>
-        <Btn t={t} variant="secondary" icon={Download} onClick={exportCSV}>Export CSV</Btn>
+        <Btn t={t} variant="secondary" icon={Download} onClick={exportCSV}>Export PDF</Btn>
       </div>
 
       <Card t={t} className="p-4 flex flex-wrap items-end gap-3">
