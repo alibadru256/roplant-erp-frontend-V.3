@@ -156,7 +156,7 @@ function auditLogFromApi(row) {
 function quotationFromApi(row) {
   return {
     id: row.id, docNo: row.doc_no, customerId: row.customer_id, customerName: row.customer_name,
-    deliverTo: row.deliver_to || '', account: row.account || '', yourReference: row.your_reference || '',
+    subject: row.subject || '', account: row.account || '', yourReference: row.your_reference || '',
     taxExempt: row.tax_exempt, expiry: row.expiry ? String(row.expiry).slice(0, 10) : '',
     date: (row.created_at || '').slice(0, 10),
     items: (row.items || []).map(i => ({ code: i.code, description: i.description, qty: i.qty, unitPrice: Number(i.unitPrice), discPct: Number(i.discPct || 0) })),
@@ -279,9 +279,14 @@ const api = {
   createReturn: (body, key) => apiRequest('/returns', { method: 'POST', body, idempotencyKey: key }),
 
   listQuotations: (params = {}) => apiRequest(`/quotations?${new URLSearchParams(params)}`),
+  nextQuotationNumber: () => apiRequest('/quotations/next-number'),
   createQuotation: (body) => apiRequest('/quotations', { method: 'POST', body }),
+  fetchQuotationPdf: (id) => apiRequest(`/quotations/${id}/pdf`, { asBlob: true }),
+  downloadQuotationPdf: async (id) => { const blob = await apiRequest(`/quotations/${id}/pdf`, { asBlob: true }); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `proforma-${id}.pdf`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 30000); },
 
   listUsers: () => apiRequest('/users'),
+  getRolePermissions: () => apiRequest('/users/permissions'),
+  updateRolePermissions: (role, modules) => apiRequest(`/users/permissions/${encodeURIComponent(role)}`, { method: 'PUT', body: { modules } }),
   createUser: (body) => apiRequest('/users', { method: 'POST', body }),
   updateUser: (id, body) => apiRequest(`/users/${id}`, { method: 'PUT', body }),
   setUserStatus: (id, status) => apiRequest(`/users/${id}/status`, { method: 'PUT', body: { status } }),
@@ -417,6 +422,7 @@ const DEFAULT_PERMISSIONS = {
   Sales: ['dashboard', 'locations', 'stockmgmt', 'pos', 'customers', 'returns', 'documents', 'whatsapp'],
   Inventory: ['dashboard', 'inventory', 'locations', 'icc', 'stockmgmt', 'purchasing', 'returns'],
   Accountant: ['dashboard', 'locations', 'icc', 'stockmgmt', 'reports', 'customers', 'suppliers', 'documents', 'whatsapp'],
+  Warehouse: ['dashboard', 'inventory', 'locations', 'icc', 'stockmgmt'],
 };
 
 const NAV_ITEMS = [
@@ -875,12 +881,12 @@ function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, i
             <td style={{ ...cellStyle, borderTop: 'none', textAlign: 'right', width: 110 }}>{fmt(subtotal)}</td>
           </tr>
           <tr>
-            <td style={{ ...cellStyle, borderTop: 'none', textAlign: 'left', fontWeight: 700 }}>E&amp;O.E</td>
+            <td style={{ ...cellStyle, borderTop: 'none', textAlign: 'left' }}></td>
             <td style={{ ...cellStyle, borderTop: 'none', textAlign: 'right' }}>VAT {companyInfo.taxRate}%</td>
             <td style={{ ...cellStyle, borderTop: 'none', textAlign: 'right' }}>{fmt(vat)}</td>
           </tr>
           <tr>
-            <td style={{ ...cellStyle, borderTop: 'none' }}></td>
+            <td style={{ ...cellStyle, borderTop: 'none', textAlign: 'left', fontWeight: 700 }}>E&amp;O.E</td>
             <td style={{ ...cellStyle, borderTop: 'none', textAlign: 'right', fontWeight: 700 }}>Total</td>
             <td style={{ ...cellStyle, borderTop: 'none', textAlign: 'right', fontWeight: 700 }}>{fmt(total)}</td>
           </tr>
@@ -1398,7 +1404,7 @@ export default function App() {
   }, [activeModule]); // eslint-disable-line
 
   useEffect(() => {
-    if (role && !permissions[role]?.includes(activeModule)) setActiveModule('dashboard');
+    if (role && !permissions[role]?.includes(activeModule) && !(currentUser?.isOwner && activeModule === 'users')) setActiveModule('dashboard');
   }, [role]); // eslint-disable-line
 
   useEffect(() => {
@@ -1419,7 +1425,7 @@ export default function App() {
     });
   };
 
-  const visibleNav = NAV_ITEMS.filter(n => permissions[role]?.includes(n.id));
+  const visibleNav = NAV_ITEMS.filter(n => permissions[role]?.includes(n.id) || (currentUser?.isOwner && n.id === 'users'));
 
   const logout = () => {
     logAudit({ action: 'Logged out', module: 'Auth' });
@@ -2745,6 +2751,29 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
 
   const send = async () => {
     if (!phone) { notify('Type the customer\'s phone number first.', 'error'); return; }
+    if (messageType === 'proforma') {
+      if (!proforma?.id) { notify('Create and save the proforma before sharing its PDF.', 'error'); return; }
+      try {
+        const c = await ensureCustomer();
+        const blob = await api.fetchQuotationPdf(proforma.id);
+        const file = new File([blob], `Proforma-${proforma.docNo}.pdf`, { type: 'application/pdf' });
+        if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [file] }))) {
+          await navigator.share({ files: [file], title: `Proforma ${proforma.docNo}`, text: `Proforma invoice from ${companyInfo.name} for ${c.name}` });
+          logAudit({ action: `Shared proforma PDF #${proforma.docNo} for ${c.name}`, module: 'WhatsApp' });
+          notify('PDF share sheet opened. Select WhatsApp and choose the customer chat.');
+        } else {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a'); a.href = url; a.download = `Proforma-${proforma.docNo}.pdf`; a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 30000);
+          window.open(buildWhatsAppLink(phone, `Hello ${c.name}, please find proforma invoice ${proforma.docNo} attached.`), '_blank');
+          notify('PDF downloaded and WhatsApp opened. Attach the downloaded PDF in the chat; no invoice details were sent as text.');
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+        notify(`Could not share proforma PDF: ${err.message}`, 'error');
+      }
+      return;
+    }
     if (!message.trim()) { notify('Nothing to send yet.', 'error'); return; }
     try {
       const c = await ensureCustomer();
@@ -2766,7 +2795,7 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
     try {
       const matched = customers.find(c => normText(c.name) === normText(q.customerName));
       const { quotation } = await api.createQuotation({
-        customerId: matched?.id, customerName: q.customerName, deliverTo: q.deliverTo, account: q.account,
+        customerId: matched?.id, customerName: q.customerName, subject: q.subject, docNo: q.docNo, account: q.account,
         yourReference: q.yourReference, taxExempt: q.taxExempt, expiry: q.expiry, items: q.items,
       });
       const mapped = quotationFromApi(quotation);
@@ -2829,12 +2858,7 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
               : <div className="text-sm" style={{ color: t.textMuted }}>Create a pro forma for this customer, then send it.</div>}
             <div className="flex flex-wrap gap-2">
               <Btn t={t} variant="primary" icon={FileText} onClick={openComposer} disabled={!customerText.trim()}>{proforma ? 'Create another' : 'Create pro forma'}</Btn>
-              {proforma && <Btn t={t} variant="secondary" icon={Download} onClick={() => downloadPdf(`proforma-${proforma.docNo}.pdf`, {
-                companyInfo, docTitle: 'PROFORMA/INVOICE', docNo: proforma.docNo, date: proforma.date,
-                customerLines: [`M/s: ${proforma.customerName}`, proforma.deliverTo ? `Deliver To: ${proforma.deliverTo}` : null].filter(Boolean),
-                items: proforma.items.map(i => ({ qty: i.qty, particulars: i.description, rate: i.unitPrice * (1 - i.discPct / 100), amount: i.qty * i.unitPrice * (1 - i.discPct / 100) })),
-                subtotal: proforma.subtotal, vat: proforma.tax, total: proforma.total, footer: 'All accounts are due on demand',
-              })}>Download PDF</Btn>}
+              {proforma && <Btn t={t} variant="secondary" icon={Download} onClick={() => api.downloadQuotationPdf(proforma.id).catch(err => notify(err.message, 'error'))}>Download PDF</Btn>}
             </div>
             {!customerText.trim() && <p className="text-xs" style={{ color: t.textFaint }}>Type the customer's name above first.</p>}
           </div>
@@ -2850,21 +2874,20 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
         <div>
           <p className="text-xs mb-1" style={{ color: t.textFaint }}>Preview</p>
           <div className="p-3 rounded-md text-sm whitespace-pre-wrap" style={{ background: t.surfaceAlt, border: `1px solid ${t.border}`, minHeight: 60, color: t.text }}>
-            {message || <span style={{ color: t.textFaint }}>Nothing to preview yet.</span>}
+            {messageType === 'proforma' && proforma
+              ? <span>PDF attachment: <b>Proforma-{proforma.docNo}.pdf</b><br />Saved proforma for {proforma.customerName} · {money(proforma.total, companyInfo.currency)}. The invoice line items will be inside the PDF, not sent as a text summary.</span>
+              : message || <span style={{ color: t.textFaint }}>Nothing to preview yet.</span>}
           </div>
         </div>
 
-        <Btn t={t} variant="primary" icon={Send} onClick={send} disabled={!phone || !message.trim()}>Open in WhatsApp</Btn>
+        <Btn t={t} variant="primary" icon={Send} onClick={send} disabled={!phone || (messageType === 'proforma' ? !proforma?.id : !message.trim())}>{messageType === 'proforma' ? 'Share proforma PDF' : 'Open in WhatsApp'}</Btn>
 
         <div className="text-xs p-3 rounded-md" style={{ background: t.warningSoft, color: t.warning }}>
-          This opens WhatsApp with the message ready to go — a person still taps Send. To share a PDF,
-          download it first (pro forma: "Download PDF" above; invoices: Quotations & Invoices), then attach
-          it inside the WhatsApp chat once it opens. Sending automatically with no one involved needs
-          WhatsApp's paid Business API — a backend integration for later.
+          Proformas are shared as PDF files using your device's share sheet. Select WhatsApp and the customer chat, then tap Send. If file sharing is unavailable, the PDF downloads and you attach it manually. Other message types open WhatsApp with text. Automatic sending without your confirmation requires WhatsApp Business API credentials.
         </div>
       </Card>
 
-      {composerOpen && <QuotationComposer t={t} customers={customers} products={products} companyInfo={companyInfo} nextDocNo={3728 + (quotations?.length || 0) + 1}
+      {composerOpen && <QuotationComposer t={t} customers={customers} products={products} companyInfo={companyInfo} nextDocNo={4255}
         initialCustomerName={customer?.name || customerText.trim()} onClose={() => setComposerOpen(false)} onSave={saveProforma} notify={notify} saving={savingQuote} />}
     </div>
   );
@@ -2875,7 +2898,7 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
   const [modal, setModal] = useState(false);
   const [viewQuote, setViewQuote] = useState(null);
   const [viewInvoice, setViewInvoice] = useState(null);
-  const nextDocNo = 3728 + quotations.length + 1;
+  const nextDocNo = 4255;
 
   const [creatingQuote, setCreatingQuote] = useState(false);
   const createQuotation = async (q) => {
@@ -2883,7 +2906,7 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
     try {
       const matchedCustomer = customers.find(c => c.name.toLowerCase() === q.customerName.trim().toLowerCase());
       const { quotation } = await api.createQuotation({
-        customerId: matchedCustomer?.id, customerName: q.customerName, deliverTo: q.deliverTo,
+        customerId: matchedCustomer?.id, customerName: q.customerName, subject: q.subject, docNo: q.docNo,
         account: q.account, yourReference: q.yourReference, taxExempt: q.taxExempt, expiry: q.expiry,
         items: q.items,
       });
@@ -2922,14 +2945,14 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
       {tab === 'quotations' && (
         <Card t={t} className="overflow-x-auto">
           <table className="w-full text-sm">
-            <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['Doc No', 'Date', 'Customer', 'Deliver To', 'Total', 'Expiry', ''].map(h => <th key={h} className="text-left px-4 py-3 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
+            <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['Doc No', 'Date', 'Customer', 'Subject', 'Total', 'Expiry', ''].map(h => <th key={h} className="text-left px-4 py-3 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
             <tbody>
               {quotations.map(q => (
                 <tr key={q.id} style={{ borderBottom: `1px solid ${t.border}` }}>
                   <td className="px-4 py-3" style={{ fontFamily: "'JetBrains Mono',monospace" }}>{q.docNo}</td>
                   <td className="px-4 py-3 text-xs">{q.date}</td>
                   <td className="px-4 py-3">{q.customerName}</td>
-                  <td className="px-4 py-3 text-xs">{q.deliverTo}</td>
+                  <td className="px-4 py-3 text-xs">{q.subject}</td>
                   <td className="px-4 py-3">{fmt(q.total)}</td>
                   <td className="px-4 py-3 text-xs">{q.expiry}</td>
                   <td className="px-4 py-3"><Btn t={t} variant="secondary" icon={Printer} onClick={() => setViewQuote(q)}>View / Print</Btn></td>
@@ -2968,13 +2991,13 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
       {viewQuote && (
         <Modal t={t} title={`Quotation #${viewQuote.docNo}`} onClose={() => setViewQuote(null)} wide
           footer={<>
-            <Btn t={t} variant="secondary" icon={Download} onClick={() => downloadPdf(`quotation-${viewQuote.docNo}.pdf`, {
-              companyInfo, docTitle: 'PROFORMA/INVOICE', docNo: viewQuote.docNo, date: viewQuote.date,
-              customerLines: [`M/s: ${viewQuote.customerName}`, viewQuote.deliverTo ? `Deliver To: ${viewQuote.deliverTo}` : null].filter(Boolean),
-              items: viewQuote.items.map(i => ({ qty: i.qty, particulars: i.description, rate: i.unitPrice * (1 - i.discPct / 100), amount: i.qty * i.unitPrice * (1 - i.discPct / 100) })),
-              subtotal: viewQuote.subtotal, vat: viewQuote.tax, total: viewQuote.total, footer: 'All accounts are due on demand',
-            })}>PDF</Btn>
-            <Btn t={t} variant="primary" icon={Printer} onClick={() => window.print()}>Print</Btn>
+            <Btn t={t} variant="secondary" icon={Download} onClick={() => api.downloadQuotationPdf(viewQuote.id).catch(err => notify(err.message, 'error'))}>PDF</Btn>
+            <Btn t={t} variant="primary" icon={Printer} onClick={async () => {
+              const popup = window.open('about:blank', '_blank');
+              if (!popup) { notify('Allow pop-ups to open the proforma PDF for printing.', 'error'); return; }
+              try { const blob = await api.fetchQuotationPdf(viewQuote.id); const url = URL.createObjectURL(blob); popup.location.href = url; setTimeout(() => URL.revokeObjectURL(url), 60000); }
+              catch (err) { popup.close(); notify(err.message, 'error'); }
+            }}>Print</Btn>
           </>}>
           <QuotationPrintable quote={viewQuote} companyInfo={companyInfo} />
         </Modal>
@@ -3005,7 +3028,10 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
  */
 function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onClose, onSave, notify, saving, initialCustomerName = '' }) {
   const [customerName, setCustomerName] = useState(initialCustomerName);
-  const [deliverTo, setDeliverTo] = useState('');
+  const [subject, setSubject] = useState('');
+  const [docNo, setDocNo] = useState(String(nextDocNo || 4255));
+  const [docNoEdited, setDocNoEdited] = useState(false);
+  useEffect(() => { api.nextQuotationNumber().then(r => { if (!docNoEdited) setDocNo(String(r.nextNumber)); }).catch(() => {}); }, [docNoEdited]);
   const [yourReference, setYourReference] = useState('');
   const [expiry, setExpiry] = useState(() => { const d = new Date(); d.setDate(d.getDate() + 14); return d.toISOString().slice(0, 10); });
   const [taxExempt, setTaxExempt] = useState(false);
@@ -3027,7 +3053,7 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
       notify('Every line item needs a description, a positive quantity, and a valid rate.', 'error'); return;
     }
     onSave({
-      customerName, deliverTo, yourReference, expiry, taxExempt, account: 'N/A',
+      customerName, subject, docNo: docNoEdited ? docNo.trim() : null, yourReference, expiry, taxExempt, account: 'N/A',
       items: items.map(i => ({ code: 'TECH', description: i.description, qty: Number(i.qty), unitPrice: Number(i.unitPrice), discPct: 0 })),
       subtotal, tax, total,
     });
@@ -3059,14 +3085,14 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
               <input value={customerName} onChange={e => setCustomerName(e.target.value)} placeholder="Customer / organisation name *" style={lineInput} list="quote-customer-suggestions" />
             </div>
             <datalist id="quote-customer-suggestions">{customers.map(c => <option key={c.id} value={c.name} />)}</datalist>
-            <input value={deliverTo} onChange={e => setDeliverTo(e.target.value)} placeholder="Deliver to / address (optional)" style={{ ...lineInput, marginTop: 6 }} />
-            <input value={yourReference} onChange={e => setYourReference(e.target.value)} placeholder="Your reference (optional)" style={{ ...lineInput, marginTop: 6 }} />
+            <input value={subject} onChange={e => setSubject(e.target.value)} placeholder="Subject (optional)" style={{ ...lineInput, marginTop: 6 }} />
+            <input value={yourReference} onChange={e => setYourReference(e.target.value)} placeholder="Ref (optional)" style={{ ...lineInput, marginTop: 6 }} />
           </div>
           <div style={{ flex: '1 1 200px', border: '1px solid #000' }}>
             <div style={{ background: '#000', color: '#fff', textAlign: 'center', padding: '4px 0', fontWeight: 700, fontSize: 12 }}>PROFORMA/INVOICE</div>
             <div className="flex" style={{ borderTop: '1px solid #000' }}>
               <div style={{ padding: '4px 8px', fontSize: 11, borderRight: '1px solid #000', width: 60 }}>No.</div>
-              <div style={{ padding: '4px 8px', fontSize: 11, color: '#666' }}>{nextDocNo} (auto)</div>
+              <input inputMode="numeric" value={docNo} onChange={e => { setDocNo(e.target.value.replace(/[^0-9]/g, '').slice(0, 10)); setDocNoEdited(true); }} aria-label="Document number" style={{ ...lineInput, width: 110, padding: '4px 8px', fontSize: 11 }} />
             </div>
             <div className="flex" style={{ borderTop: '1px solid #000' }}>
               <div style={{ padding: '4px 8px', fontSize: 11, borderRight: '1px solid #000', width: 60 }}>Date</div>
@@ -3136,8 +3162,8 @@ function QuotationPrintable({ quote, companyInfo }) {
       date={quote.date}
       customerLines={[
         quote.customerName,
-        quote.deliverTo ? `Deliver To: ${quote.deliverTo}` : null,
-        quote.yourReference ? `Your Ref: ${quote.yourReference}` : null,
+        quote.subject ? `Subject: ${quote.subject}` : null,
+        quote.yourReference ? `Ref: ${quote.yourReference}` : null,
       ].filter(Boolean)}
       items={quote.items.map(i => ({
         qty: i.qty, particulars: i.description,
@@ -3986,22 +4012,29 @@ function UsersSecurity({ t, users, refetchUsers, permissions, setPermissions, au
   });
   const [editingUser, setEditingUser] = useState(null); // null = closed, 'new' = create, or a user object = edit
   const [savingUser, setSavingUser] = useState(false);
-  const VALID_ROLES = ['Admin', 'Manager', 'Sales', 'Inventory', 'Accountant'];
+  const VALID_ROLES = ['Admin', 'Manager', 'Sales', 'Inventory', 'Accountant', 'Warehouse'];
 
-  // NOTE: this permission matrix has no backend table behind it — it's a local UI
-  // convenience that decides which nav items a role sees, not a security boundary. Real
-  // enforcement already happens server-side on every route (requireRole checks), independent
-  // of whatever this toggle shows, so it staying local doesn't create a security gap — it
-  // just means a change here won't be visible to a teammate until they've reloaded with the
-  // same build. A real fix would need a permissions table and endpoints, which don't exist yet.
-  const togglePermission = (r, moduleId) => {
+  const [savingPermission, setSavingPermission] = useState('');
+  useEffect(() => {
     if (!isOwner) return;
-    setPermissions(prev => {
-      const has = prev[r].includes(moduleId);
-      const updated = { ...prev, [r]: has ? prev[r].filter(m => m !== moduleId) : [...prev[r], moduleId] };
-      logAudit({ action: `${has ? 'Removed' : 'Granted'} "${moduleId}" access for role ${r}`, module: 'Users & Security', before: has ? 'Had access' : 'No access', after: has ? 'No access' : 'Has access' });
-      return updated;
-    });
+    api.getRolePermissions().then(data => setPermissions(data.permissions)).catch(err => notify(`Could not load saved permissions: ${err.message}`, 'error'));
+  }, [isOwner]);
+
+  const togglePermission = async (r, moduleId) => {
+    if (!isOwner || savingPermission) return;
+    const before = permissions;
+    const has = before[r]?.includes(moduleId);
+    const modules = has ? before[r].filter(m => m !== moduleId) : [...(before[r] || []), moduleId];
+    const updated = { ...before, [r]: modules };
+    setSavingPermission(`${r}:${moduleId}`);
+    setPermissions(updated);
+    try {
+      await api.updateRolePermissions(r, modules);
+      notify(`${r}: ${moduleId} access ${has ? 'revoked' : 'granted'} and saved.`);
+    } catch (err) {
+      setPermissions(before);
+      notify(`Permission change was not saved: ${err.message}`, 'error');
+    } finally { setSavingPermission(''); }
   };
 
   const toggleBackdate = async (u) => {
@@ -4103,10 +4136,10 @@ function UsersSecurity({ t, users, refetchUsers, permissions, setPermissions, au
               <tr key={n.id} style={{ borderTop: `1px solid ${t.border}` }}>
                 <td className="px-3 py-2">{n.label}</td>
                 {roles.map(r => {
-                  const has = permissions[r].includes(n.id);
+                  const has = (permissions[r] || []).includes(n.id);
                   return (
                     <td key={r} className="px-3 py-2 text-center">
-                      <button disabled={!isOwner} onClick={() => togglePermission(r, n.id)} style={{ cursor: isOwner ? 'pointer' : 'default' }}>
+                      <button disabled={!isOwner || !!savingPermission} onClick={() => togglePermission(r, n.id)} style={{ cursor: isOwner ? 'pointer' : 'default' }}>
                         {has ? <CheckCircle2 size={15} style={{ color: t.success, margin: '0 auto' }} /> : <span style={{ color: t.textFaint }}>—</span>}
                       </button>
                     </td>
