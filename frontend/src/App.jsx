@@ -70,7 +70,7 @@ let refreshInFlight = null;
 //   withEtag     — return { data, etag } so the caller can remember the ETag ONLY once it has
 //                  actually applied that data.
 //   asBlob       — return the response body as a Blob (product photos).
-async function apiRequest(path, { method = 'GET', body, auth = true, retry = true, ifNoneMatch, withEtag, asBlob, idempotencyKey } = {}) {
+async function apiRequest(path, { method = 'GET', body, auth = true, retry = true, ifNoneMatch, withEtag, asBlob, idempotencyKey, cache } = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey; // double-tap / retry protection (server replays the first result)
   if (auth) { const t = getToken(); if (t) headers.Authorization = `Bearer ${t}`; }
@@ -80,7 +80,7 @@ async function apiRequest(path, { method = 'GET', body, auth = true, retry = tru
   try {
     // cache: 'no-store' for conditional calls — the app does its own ETag handling, so the browser
     // must not also answer from (or silently revalidate) its own cache.
-    res = await fetch(`${API_BASE}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, ...(withEtag ? { cache: 'no-store' } : {}) });
+    res = await fetch(`${API_BASE}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, ...(cache || withEtag ? { cache: cache || 'no-store' } : {}) });
   } catch (networkErr) {
     throw new Error('Cannot reach the backend API. Is it running, and is API_BASE correct? (See the note in the API client.)');
   }
@@ -157,8 +157,8 @@ function quotationFromApi(row) {
   return {
     id: row.id, docNo: row.doc_no, customerId: row.customer_id, customerName: row.customer_name,
     subject: row.subject || '', account: row.account || '', yourReference: row.your_reference || '',
-    taxExempt: row.tax_exempt, expiry: row.expiry ? String(row.expiry).slice(0, 10) : '',
-    date: (row.created_at || '').slice(0, 10),
+    taxExempt: row.tax_exempt,
+    date: String(row.document_date || row.created_at || '').slice(0, 10),
     items: (row.items || []).map(i => ({ code: i.code, description: i.description, qty: i.qty, unitPrice: Number(i.unitPrice), discPct: Number(i.discPct || 0) })),
     subtotal: Number(row.subtotal), tax: Number(row.tax), total: Number(row.total),
   };
@@ -281,12 +281,12 @@ const api = {
   listQuotations: (params = {}) => apiRequest(`/quotations?${new URLSearchParams(params)}`),
   nextQuotationNumber: () => apiRequest('/quotations/next-number'),
   createQuotation: (body) => apiRequest('/quotations', { method: 'POST', body }),
-  fetchQuotationPdf: (id) => apiRequest(`/quotations/${id}/pdf`, { asBlob: true }),
-  downloadQuotationPdf: async (id) => { const blob = await apiRequest(`/quotations/${id}/pdf`, { asBlob: true }); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `proforma-${id}.pdf`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 30000); },
+  fetchQuotationPdf: async (id) => { const el = document.getElementById('whatsapp-proforma-print-area') || document.getElementById('print-area'); if (!el) throw new Error('Open the saved proforma preview before creating its PDF.'); return renderDocumentPdfBlob(el); },
+  downloadQuotationPdf: async (id) => { const el = document.getElementById('print-area') || document.getElementById('whatsapp-proforma-print-area'); if (!el) throw new Error('Open the saved proforma preview before downloading its PDF.'); const blob = await renderDocumentPdfBlob(el); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `proforma-${id}.pdf`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 30000); },
 
   listUsers: () => apiRequest('/users'),
-  getRolePermissions: () => apiRequest('/users/permissions'),
-  updateRolePermissions: (role, modules) => apiRequest(`/users/permissions/${encodeURIComponent(role)}`, { method: 'PUT', body: { modules } }),
+  getRolePermissions: () => apiRequest('/users/permissions', { cache: 'no-store' }),
+  updateRolePermissions: (role, modules) => apiRequest(`/users/permissions/${encodeURIComponent(role)}`, { method: 'PUT', body: { modules }, cache: 'no-store' }),
   createUser: (body) => apiRequest('/users', { method: 'POST', body }),
   updateUser: (id, body) => apiRequest(`/users/${id}`, { method: 'PUT', body }),
   setUserStatus: (id, status) => apiRequest(`/users/${id}/status`, { method: 'PUT', body: { status } }),
@@ -708,6 +708,41 @@ function buildProformaPdfString({ companyInfo, docTitle, docNo, date, customerLi
   return pdf;
 }
 
+async function renderDocumentPdfBlob(element) {
+  if (!element) throw new Error('Printable document is not available.');
+  const html2pdfModule = await import('html2pdf.js');
+  const html2pdf = html2pdfModule.default || html2pdfModule;
+  // The WhatsApp tab keeps its document mounted outside the viewport so it does not
+  // disturb the screen. html2canvas can clip such off-screen nodes, so render a temporary
+  // in-viewport clone. The clone is removed even if PDF generation fails.
+  let renderNode = element;
+  let temporaryHost = null;
+  if (element.id === 'whatsapp-proforma-print-area' || element.getBoundingClientRect().left < 0) {
+    temporaryHost = document.createElement('div');
+    temporaryHost.setAttribute('aria-hidden', 'true');
+    Object.assign(temporaryHost.style, {
+      position: 'fixed', left: '0', top: '0', width: '794px', background: '#fff',
+      zIndex: '2147483647', pointerEvents: 'none', overflow: 'visible',
+    });
+    renderNode = element.cloneNode(true);
+    renderNode.removeAttribute('id');
+    temporaryHost.appendChild(renderNode);
+    document.body.appendChild(temporaryHost);
+  }
+  try {
+    return await html2pdf().set({
+      margin: 0,
+      filename: 'roplant-document.pdf',
+      image: { type: 'jpeg', quality: 0.98 },
+      html2canvas: { scale: 2, useCORS: true, backgroundColor: '#ffffff', logging: false, scrollX: 0, scrollY: 0 },
+      jsPDF: { unit: 'mm', format: 'letter', orientation: 'portrait' },
+      pagebreak: { mode: ['css', 'legacy'] },
+    }).from(renderNode).outputPdf('blob');
+  } finally {
+    if (temporaryHost) temporaryHost.remove();
+  }
+}
+
 function downloadPdf(filename, pdfDataProps) {
   const pdfString = buildProformaPdfString(pdfDataProps);
   const bytes = new Uint8Array(pdfString.length);
@@ -812,9 +847,9 @@ const cellStyle = { border: '1px solid #000', padding: '5px 8px', textAlign: 'ce
  * an auto-computed "Amount in words", and a signature line. Used for both quotations
  * and sale invoices — they're the same physical pad in real use.
  */
-function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, items, subtotal, vat, total, footer }) {
+function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, items, subtotal, vat, total, footer, printId = 'print-area' }) {
   return (
-    <div id="print-area" style={{ background: '#fff', color: '#000', padding: 28, fontFamily: "Georgia, 'Times New Roman', serif" }}>
+    <div id={printId} style={{ background: '#fff', color: '#000', padding: 56, fontFamily: "Georgia, 'Times New Roman', serif" }}>
       <div className="text-center">
         {companyInfo.logo && <img src={companyInfo.logo} alt="Company logo" style={{ height: 56, margin: '0 auto 6px', display: 'block' }} />}
         <div style={{ fontSize: 32, fontWeight: 800, letterSpacing: 1 }}>{companyInfo.name}</div>
@@ -1186,9 +1221,9 @@ function LoginScreen({ t, onLogin }) {
     setError('');
     setLoading(true);
     try {
-      const { token, refreshToken, user } = await api.login(username, password);
+      const { token, refreshToken, user, permissions } = await api.login(username, password);
       setTokens(token, refreshToken);
-      onLogin(user);
+      onLogin({ ...user, permissions: permissions || [] });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -1223,6 +1258,16 @@ export default function App() {
   const [sessionChecked, setSessionChecked] = useState(false);
   const role = currentUser?.role || null;
   const [permissions, setPermissions] = useState(DEFAULT_PERMISSIONS);
+  const effectiveRoleModules = Array.isArray(currentUser?.permissions) ? currentUser.permissions : (permissions[role] || []);
+  const canAccessAny = (moduleIds) => !!currentUser?.isOwner || moduleIds.some(moduleId => effectiveRoleModules.includes(moduleId));
+  useEffect(() => {
+    if (!currentUser || currentUser.isOwner || !Array.isArray(currentUser.permissions)) return;
+    setPermissions(prev => {
+      const old = prev[currentUser.role] || [];
+      return old.length === currentUser.permissions.length && old.every((value, index) => value === currentUser.permissions[index])
+        ? prev : { ...prev, [currentUser.role]: currentUser.permissions };
+    });
+  }, [currentUser?.id, currentUser?.role, currentUser?.permissions]);
   const [activeModule, setActiveModule] = useState('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   useEffect(() => {
@@ -1265,8 +1310,29 @@ export default function App() {
   // initial*/auditLog arrays above: real data replaces this immediately on load, and this way
   // a failed fetch shows nothing rather than fabricated purchase orders.
   const [txnInfo, setTxnInfo] = useState({ canBackdate: false, closedThrough: null });
-  const refreshTxnInfo = () => api.me().then((d) => setTxnInfo({ canBackdate: !!d.user?.canBackdate, closedThrough: d.booksClosedThrough ? String(d.booksClosedThrough).slice(0, 10) : null })).catch(() => {});
-  useEffect(() => { if (currentUser) refreshTxnInfo(); else setTxnInfo({ canBackdate: false, closedThrough: null }); }, [currentUser?.id]); // eslint-disable-line
+  const refreshTxnInfo = () => api.me().then((d) => {
+    setTxnInfo({ canBackdate: !!d.user?.canBackdate, closedThrough: d.booksClosedThrough ? String(d.booksClosedThrough).slice(0, 10) : null });
+    if (d.user && Array.isArray(d.permissions)) {
+      setPermissions(prev => {
+        const old = prev[d.user.role] || [];
+        return old.length === d.permissions.length && old.every((value, index) => value === d.permissions[index]) ? prev : { ...prev, [d.user.role]: d.permissions };
+      });
+      setCurrentUser(prev => {
+        if (!prev) return prev;
+        const samePermissions = Array.isArray(prev.permissions) && prev.permissions.length === d.permissions.length && prev.permissions.every((value, index) => value === d.permissions[index]);
+        if (prev.role === d.user.role && prev.isOwner === d.user.isOwner && prev.canBackdate === d.user.canBackdate && samePermissions) return prev;
+        return { ...prev, ...d.user, permissions: d.permissions };
+      });
+    }
+  }).catch(() => {});
+  useEffect(() => {
+    if (!currentUser) { setTxnInfo({ canBackdate: false, closedThrough: null }); return undefined; }
+    refreshTxnInfo();
+    const interval = setInterval(refreshTxnInfo, 10000);
+    const onFocus = () => refreshTxnInfo();
+    window.addEventListener('focus', onFocus);
+    return () => { clearInterval(interval); window.removeEventListener('focus', onFocus); };
+  }, [currentUser?.id]); // eslint-disable-line
   const txnCtx = useMemo(() => ({ ...txnInfo, refresh: refreshTxnInfo }), [txnInfo]); // eslint-disable-line
   const [purchaseOrders, setPurchaseOrders] = useState([]);
   const [returns, setReturns] = useState([]);
@@ -1276,7 +1342,10 @@ export default function App() {
   useEffect(() => {
     if (!getToken()) { setSessionChecked(true); return; }
     api.me()
-      .then((data) => setCurrentUser(data.user))
+      .then((data) => {
+        setCurrentUser({ ...data.user, permissions: data.permissions || [] });
+        if (Array.isArray(data.permissions)) setPermissions(prev => ({ ...prev, [data.user.role]: data.permissions }));
+      })
       .catch(() => setTokens(null, null))
       .finally(() => setSessionChecked(true));
   }, []);
@@ -1301,6 +1370,7 @@ export default function App() {
   const productsSeqRef = useRef(0);
   const productsAppliedSeqRef = useRef(0);
   const refetchProducts = (opts) => {
+    if (!canAccessAny(['inventory', 'pos', 'purchasing', 'stockmgmt', 'returns', 'documents', 'reports'])) return Promise.resolve();
     const background = opts?.background === true;
     const full = opts?.full === true;
     const seq = ++productsSeqRef.current;
@@ -1318,38 +1388,39 @@ export default function App() {
   };
   useEffect(() => {
     if (!currentUser) return;
-    refetchProducts({ full: true });
-  }, [currentUser]);
+    if (canAccessAny(['inventory', 'pos', 'purchasing', 'stockmgmt', 'returns', 'documents', 'reports'])) refetchProducts({ full: true });
+    else { setProducts([]); productsEtagRef.current = null; setProductsLoading(false); }
+  }, [currentUser?.id, permissions]);
 
-  const refetchSales = () => api.listSales({ pageSize: 200 }).then((data) => setSales(data.sales.map(saleFromApi))).catch((err) => notify(err.message, 'error'));
-  useEffect(() => { if (currentUser) refetchSales(); }, [currentUser]);
+  const refetchSales = () => { if (!canAccessAny(['pos', 'reports'])) return Promise.resolve(); return api.listSales({ pageSize: 200 }).then((data) => setSales(data.sales.map(saleFromApi))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (canAccessAny(['pos', 'reports'])) refetchSales(); else setSales([]); }, [currentUser?.id, permissions]);
 
-  const refetchCustomers = () => api.listCustomers({ pageSize: 200 }).then((data) => setCustomers(data.customers.map(customerFromApi))).catch((err) => notify(err.message, 'error'));
-  useEffect(() => { if (currentUser) refetchCustomers(); }, [currentUser]);
+  const refetchCustomers = () => { if (!canAccessAny(['customers', 'pos', 'documents', 'whatsapp', 'reports'])) return Promise.resolve(); return api.listCustomers({ pageSize: 200 }).then((data) => setCustomers(data.customers.map(customerFromApi))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (canAccessAny(['customers', 'pos', 'documents', 'whatsapp', 'reports'])) refetchCustomers(); else setCustomers([]); }, [currentUser?.id, permissions]);
 
-  const refetchSuppliers = () => api.listSuppliers({ pageSize: 200 }).then((data) => setSuppliers(data.suppliers.map(supplierFromApi))).catch((err) => notify(err.message, 'error'));
-  useEffect(() => { if (currentUser) refetchSuppliers(); }, [currentUser]);
+  const refetchSuppliers = () => { if (!canAccessAny(['suppliers', 'purchasing'])) return Promise.resolve(); return api.listSuppliers({ pageSize: 200 }).then((data) => setSuppliers(data.suppliers.map(supplierFromApi))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (canAccessAny(['suppliers', 'purchasing'])) refetchSuppliers(); else setSuppliers([]); }, [currentUser?.id, permissions]);
 
-  const refetchCategories = () => api.listCategories().then((data) => setCategories((data.categories || []).map((c) => c.name))).catch((err) => notify(err.message, 'error'));
-  useEffect(() => { if (currentUser) refetchCategories(); }, [currentUser]);
+  const refetchCategories = () => { if (!canAccessAny(['inventory', 'pos', 'purchasing'])) return Promise.resolve(); return api.listCategories().then((data) => setCategories((data.categories || []).map((c) => c.name))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (canAccessAny(['inventory', 'pos', 'purchasing'])) refetchCategories(); else setCategories([]); }, [currentUser?.id, permissions]);
 
-  const refetchPurchaseOrders = () => api.listPurchaseOrders({ pageSize: 200 }).then((data) => setPurchaseOrders(data.purchaseOrders.map(purchaseOrderFromApi))).catch((err) => notify(err.message, 'error'));
-  useEffect(() => { if (currentUser) refetchPurchaseOrders(); }, [currentUser]);
+  const refetchPurchaseOrders = () => { if (!canAccessAny(['purchasing', 'reports'])) return Promise.resolve(); return api.listPurchaseOrders({ pageSize: 200 }).then((data) => setPurchaseOrders(data.purchaseOrders.map(purchaseOrderFromApi))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (canAccessAny(['purchasing', 'reports'])) refetchPurchaseOrders(); else setPurchaseOrders([]); }, [currentUser?.id, permissions]);
 
-  const refetchMovements = () => api.listMovements({ pageSize: 300 }).then((data) => setMovements(data.movements.map(movementFromApi))).catch((err) => notify(err.message, 'error'));
-  useEffect(() => { if (currentUser) refetchMovements(); }, [currentUser]);
+  const refetchMovements = () => { if (!canAccessAny(['inventory', 'stockmgmt', 'reports'])) return Promise.resolve(); return api.listMovements({ pageSize: 300 }).then((data) => setMovements(data.movements.map(movementFromApi))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (canAccessAny(['inventory', 'stockmgmt', 'reports'])) refetchMovements(); else setMovements([]); }, [currentUser?.id, permissions]);
 
-  const refetchReturns = () => api.listReturns({ pageSize: 200 }).then((data) => setReturns(data.returns.map(returnFromApi))).catch((err) => notify(err.message, 'error'));
-  useEffect(() => { if (currentUser) refetchReturns(); }, [currentUser]);
+  const refetchReturns = () => { if (!canAccessAny(['returns', 'reports'])) return Promise.resolve(); return api.listReturns({ pageSize: 200 }).then((data) => setReturns(data.returns.map(returnFromApi))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (canAccessAny(['returns', 'reports'])) refetchReturns(); else setReturns([]); }, [currentUser?.id, permissions]);
 
-  const refetchQuotations = () => api.listQuotations({ pageSize: 200 }).then((data) => setQuotations(data.quotations.map(quotationFromApi))).catch((err) => notify(err.message, 'error'));
-  useEffect(() => { if (currentUser) refetchQuotations(); }, [currentUser]);
+  const refetchQuotations = () => { if (!canAccessAny(['documents', 'reports'])) return Promise.resolve(); return api.listQuotations({ pageSize: 200 }).then((data) => setQuotations(data.quotations.map(quotationFromApi))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (canAccessAny(['documents', 'reports'])) refetchQuotations(); else setQuotations([]); }, [currentUser?.id, permissions]);
 
-  const refetchUsers = () => { if (role !== 'Admin') return; return api.listUsers().then((data) => setUsers(data.users.map(userFromApi))).catch((err) => notify(err.message, 'error')); };
-  useEffect(() => { if (currentUser) refetchUsers(); }, [currentUser]);
+  const refetchUsers = () => { if (role !== 'Admin' || !canAccessAny(['users'])) return; return api.listUsers().then((data) => setUsers(data.users.map(userFromApi))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (role === 'Admin' && canAccessAny(['users'])) refetchUsers(); else setUsers([]); }, [currentUser?.id, permissions]);
 
-  const refetchAuditLog = () => { if (!['Admin', 'Manager'].includes(role)) return; return api.listAuditLog().then((data) => setAuditLog(data.auditLog.map(auditLogFromApi))).catch((err) => notify(err.message, 'error')); };
-  useEffect(() => { if (currentUser) refetchAuditLog(); }, [currentUser]);
+  const refetchAuditLog = () => { if (!['Admin', 'Manager'].includes(role) || !canAccessAny(['users'])) return; return api.listAuditLog().then((data) => setAuditLog(data.auditLog.map(auditLogFromApi))).catch((err) => notify(err.message, 'error')); };
+  useEffect(() => { if (!currentUser) return; if (['Admin', 'Manager'].includes(role) && canAccessAny(['users'])) refetchAuditLog(); else setAuditLog([]); }, [currentUser?.id, permissions]);
 
   /**
    * Multi-user consistency: without this, two people logged in at the same time would each
@@ -1425,7 +1496,11 @@ export default function App() {
     });
   };
 
-  const visibleNav = NAV_ITEMS.filter(n => permissions[role]?.includes(n.id) || (currentUser?.isOwner && n.id === 'users'));
+  const visibleNav = NAV_ITEMS.filter(n => currentUser?.isOwner || effectiveRoleModules.includes(n.id));
+  useEffect(() => {
+    if (!currentUser || currentUser.isOwner) return;
+    if (!effectiveRoleModules.includes(activeModule)) setActiveModule(effectiveRoleModules[0] || 'dashboard');
+  }, [currentUser?.id, currentUser?.isOwner, role, currentUser?.permissions, permissions, activeModule]);
 
   const logout = () => {
     logAudit({ action: 'Logged out', module: 'Auth' });
@@ -1447,10 +1522,12 @@ export default function App() {
            always win over this, so the letterhead layout is unaffected. */
         table td, table th { border-right: 1px solid ${t.border}; }
         table td:last-child, table th:last-child { border-right: none; }
+        @page { size: letter; margin: 0; }
         @media print {
+          html, body { margin: 0 !important; padding: 0 !important; }
           body * { visibility: hidden !important; }
           #print-area, #print-area * { visibility: visible !important; }
-          #print-area { position: absolute; left: 0; top: 0; width: 100%; }
+          #print-area { position: absolute; left: 0; top: 0; width: 8.5in; box-sizing: border-box; }
         }`}</style>
 
       {/* SIDEBAR — on a phone, tapping anywhere outside the open menu closes it (no need to tap inside it first) */}
@@ -2694,8 +2771,8 @@ function ScanModal({ t, onClose, onConfirm, products, confirmLabel = 'Confirm & 
  * setup or API credentials: it opens WhatsApp (app or web) with the message pre-typed into
  * the chat with that customer, and a person still taps Send themselves. It is NOT the same
  * as WhatsApp's paid Business API, which is what would be needed to send automatically from
- * the server with no human involved, or to attach a file (PDF) directly — click-to-chat is
- * text-only. See the note in the UI for exactly what that means in practice.
+ * the server with no human involved. Native file sharing is used for PDF attachments; the
+ * fallback downloads the same PDF and opens the customer chat without prefilled invoice text.
  */
 function buildWhatsAppLink(phone, message) {
   const digits = String(phone || '').replace(/\D/g, '');
@@ -2738,7 +2815,7 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
     if (messageType === 'proforma') {
       if (!proforma) return '';
       const lines = proforma.items.map(i => `• ${i.qty} × ${i.description} — ${money(i.qty * i.unitPrice * (1 - (i.discPct || 0) / 100), companyInfo.currency)}`).join('\n');
-      return `Hello ${displayName}, here is your pro forma invoice from ${companyInfo.name}.\n\nPro forma no: ${proforma.docNo}\nDate: ${proforma.date}\n\n${lines}\n\nTotal: ${money(proforma.total, companyInfo.currency)}${proforma.expiry ? `\nValid until: ${proforma.expiry}` : ''}\n\nThank you for your business.`;
+      return `Hello ${displayName}, here is your pro forma invoice from ${companyInfo.name}.\n\nPro forma no: ${proforma.docNo}\nDate: ${proforma.date}\n\n${lines}\n\nTotal: ${money(proforma.total, companyInfo.currency)}\n\nThank you for your business.`;
     }
     if (messageType === 'invoice') {
       if (!selectedSale) return '';
@@ -2758,14 +2835,14 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
         const blob = await api.fetchQuotationPdf(proforma.id);
         const file = new File([blob], `Proforma-${proforma.docNo}.pdf`, { type: 'application/pdf' });
         if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [file] }))) {
-          await navigator.share({ files: [file], title: `Proforma ${proforma.docNo}`, text: `Proforma invoice from ${companyInfo.name} for ${c.name}` });
+          await navigator.share({ files: [file], title: `Proforma ${proforma.docNo}` });
           logAudit({ action: `Shared proforma PDF #${proforma.docNo} for ${c.name}`, module: 'WhatsApp' });
           notify('PDF share sheet opened. Select WhatsApp and choose the customer chat.');
         } else {
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a'); a.href = url; a.download = `Proforma-${proforma.docNo}.pdf`; a.click();
           setTimeout(() => URL.revokeObjectURL(url), 30000);
-          window.open(buildWhatsAppLink(phone, `Hello ${c.name}, please find proforma invoice ${proforma.docNo} attached.`), '_blank');
+          window.open(buildWhatsAppLink(phone, ''), '_blank');
           notify('PDF downloaded and WhatsApp opened. Attach the downloaded PDF in the chat; no invoice details were sent as text.');
         }
       } catch (err) {
@@ -2796,7 +2873,7 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
       const matched = customers.find(c => normText(c.name) === normText(q.customerName));
       const { quotation } = await api.createQuotation({
         customerId: matched?.id, customerName: q.customerName, subject: q.subject, docNo: q.docNo, account: q.account,
-        yourReference: q.yourReference, taxExempt: q.taxExempt, expiry: q.expiry, items: q.items,
+        yourReference: q.yourReference, documentDate: q.documentDate, taxExempt: q.taxExempt, items: q.items,
       });
       const mapped = quotationFromApi(quotation);
       if (refetchQuotations) refetchQuotations();
@@ -2887,6 +2964,7 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
         </div>
       </Card>
 
+      {proforma && <div style={{ position: 'fixed', left: '-10000px', top: 0, width: '794px', background: '#fff' }} aria-hidden="true"><QuotationPrintable quote={proforma} companyInfo={companyInfo} printId="whatsapp-proforma-print-area" /></div>}
       {composerOpen && <QuotationComposer t={t} customers={customers} products={products} companyInfo={companyInfo} nextDocNo={4255}
         initialCustomerName={customer?.name || customerText.trim()} onClose={() => setComposerOpen(false)} onSave={saveProforma} notify={notify} saving={savingQuote} />}
     </div>
@@ -2907,7 +2985,7 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
       const matchedCustomer = customers.find(c => c.name.toLowerCase() === q.customerName.trim().toLowerCase());
       const { quotation } = await api.createQuotation({
         customerId: matchedCustomer?.id, customerName: q.customerName, subject: q.subject, docNo: q.docNo,
-        account: q.account, yourReference: q.yourReference, taxExempt: q.taxExempt, expiry: q.expiry,
+        account: q.account, yourReference: q.yourReference, documentDate: q.documentDate, taxExempt: q.taxExempt,
         items: q.items,
       });
       await refetchQuotations();
@@ -2945,7 +3023,7 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
       {tab === 'quotations' && (
         <Card t={t} className="overflow-x-auto">
           <table className="w-full text-sm">
-            <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['Doc No', 'Date', 'Customer', 'Subject', 'Total', 'Expiry', ''].map(h => <th key={h} className="text-left px-4 py-3 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
+            <thead><tr style={{ borderBottom: `1px solid ${t.border}` }}>{['Doc No', 'Date', 'Customer', 'Subject', 'Total', ''].map(h => <th key={h} className="text-left px-4 py-3 font-medium" style={{ color: t.textFaint, fontSize: 12 }}>{h}</th>)}</tr></thead>
             <tbody>
               {quotations.map(q => (
                 <tr key={q.id} style={{ borderBottom: `1px solid ${t.border}` }}>
@@ -2954,11 +3032,10 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
                   <td className="px-4 py-3">{q.customerName}</td>
                   <td className="px-4 py-3 text-xs">{q.subject}</td>
                   <td className="px-4 py-3">{fmt(q.total)}</td>
-                  <td className="px-4 py-3 text-xs">{q.expiry}</td>
                   <td className="px-4 py-3"><Btn t={t} variant="secondary" icon={Printer} onClick={() => setViewQuote(q)}>View / Print</Btn></td>
                 </tr>
               ))}
-              {quotations.length === 0 && <tr><td colSpan={7} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No quotations yet — create one to send a proforma to a customer.</td></tr>}
+              {quotations.length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No quotations yet — create one to send a proforma to a customer.</td></tr>}
             </tbody>
           </table>
         </Card>
@@ -2980,7 +3057,7 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
                   <td className="px-4 py-3"><Btn t={t} variant="secondary" icon={Printer} onClick={() => setViewInvoice(s)}>View / Print</Btn></td>
                 </tr>
               ))}
-              {sales.length === 0 && <tr><td colSpan={7} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No sales recorded yet — completed POS sales will appear here for reprinting anytime.</td></tr>}
+              {sales.length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No sales recorded yet — completed POS sales will appear here for reprinting anytime.</td></tr>}
             </tbody>
           </table>
         </Card>
@@ -2992,12 +3069,7 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
         <Modal t={t} title={`Quotation #${viewQuote.docNo}`} onClose={() => setViewQuote(null)} wide
           footer={<>
             <Btn t={t} variant="secondary" icon={Download} onClick={() => api.downloadQuotationPdf(viewQuote.id).catch(err => notify(err.message, 'error'))}>PDF</Btn>
-            <Btn t={t} variant="primary" icon={Printer} onClick={async () => {
-              const popup = window.open('about:blank', '_blank');
-              if (!popup) { notify('Allow pop-ups to open the proforma PDF for printing.', 'error'); return; }
-              try { const blob = await api.fetchQuotationPdf(viewQuote.id); const url = URL.createObjectURL(blob); popup.location.href = url; setTimeout(() => URL.revokeObjectURL(url), 60000); }
-              catch (err) { popup.close(); notify(err.message, 'error'); }
-            }}>Print</Btn>
+            <Btn t={t} variant="primary" icon={Printer} onClick={() => window.print()}>Print</Btn>
           </>}>
           <QuotationPrintable quote={viewQuote} companyInfo={companyInfo} />
         </Modal>
@@ -3033,28 +3105,33 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
   const [docNoEdited, setDocNoEdited] = useState(false);
   useEffect(() => { api.nextQuotationNumber().then(r => { if (!docNoEdited) setDocNo(String(r.nextNumber)); }).catch(() => {}); }, [docNoEdited]);
   const [yourReference, setYourReference] = useState('');
-  const [expiry, setExpiry] = useState(() => { const d = new Date(); d.setDate(d.getDate() + 14); return d.toISOString().slice(0, 10); });
+  const [documentDate, setDocumentDate] = useState(() => bizToday());
   const [taxExempt, setTaxExempt] = useState(false);
   const [items, setItems] = useState([{ description: '', qty: 1, unitPrice: 0 }]);
 
   const addLine = () => setItems(prev => [...prev, { description: '', qty: 1, unitPrice: 0 }]);
   const updateLine = (idx, patch) => setItems(prev => prev.map((it, i) => i === idx ? { ...it, ...patch } : it));
   const removeLine = (idx) => setItems(prev => prev.filter((_, i) => i !== idx));
-
-  const subtotal = items.reduce((s, i) => s + (Number(i.qty) || 0) * (Number(i.unitPrice) || 0), 0);
-  const tax = taxExempt ? 0 : subtotal * (companyInfo.taxRate / 100);
+  const subtotal = items.reduce((sum, item) => sum + (Number(item.qty) || 0) * (Number(item.unitPrice) || 0), 0);
+  const tax = taxExempt ? 0 : subtotal * (Number(companyInfo.taxRate) || 0) / 100;
   const total = subtotal + tax;
-  const cell = { border: '1px solid #000', padding: '5px 8px', textAlign: 'center' };
-  const lineInput = { width: '100%', border: 'none', borderBottom: '1px dotted #999', outline: 'none', fontFamily: 'inherit', fontSize: 12, background: 'transparent' };
+  const previewItems = items.filter(item => item.description.trim()).map(item => ({
+    qty: Number(item.qty) || 0,
+    particulars: item.description,
+    rate: Number(item.unitPrice) || 0,
+    amount: (Number(item.qty) || 0) * (Number(item.unitPrice) || 0),
+  }));
 
   const save = () => {
     if (!customerName.trim()) { notify('Enter a customer or organisation name.', 'error'); return; }
-    if (items.length === 0 || items.some(i => !i.description.trim() || !i.qty || i.qty <= 0 || i.unitPrice < 0)) {
+    if (!documentDate || !/^\d{4}-\d{2}-\d{2}$/.test(documentDate)) { notify('Choose a valid document date.', 'error'); return; }
+    if (items.length === 0 || items.some(item => !item.description.trim() || !Number.isFinite(Number(item.qty)) || Number(item.qty) <= 0 || !Number.isFinite(Number(item.unitPrice)) || Number(item.unitPrice) < 0)) {
       notify('Every line item needs a description, a positive quantity, and a valid rate.', 'error'); return;
     }
     onSave({
-      customerName, subject, docNo: docNoEdited ? docNo.trim() : null, yourReference, expiry, taxExempt, account: 'N/A',
-      items: items.map(i => ({ code: 'TECH', description: i.description, qty: Number(i.qty), unitPrice: Number(i.unitPrice), discPct: 0 })),
+      customerName: customerName.trim(), subject, docNo: docNoEdited ? docNo.trim() : null,
+      yourReference, documentDate, taxExempt, account: 'N/A',
+      items: items.map(item => ({ code: 'TECH', description: item.description.trim(), qty: Number(item.qty), unitPrice: Number(item.unitPrice), discPct: 0 })),
       subtotal, tax, total,
     });
   };
@@ -3065,115 +3142,90 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
         <Btn t={t} variant="secondary" onClick={onClose}>Cancel</Btn>
         <Btn t={t} variant="primary" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save Quotation'}</Btn>
       </>}>
-      <div style={{ background: '#fff', color: '#000', padding: 20, fontFamily: "Georgia, 'Times New Roman', serif", borderRadius: 8 }}>
-        <div className="text-center">
-          <div style={{ fontSize: 26, fontWeight: 800, letterSpacing: 0.5 }}>{companyInfo.name}</div>
-          <div style={{ fontSize: 11, marginTop: 2 }}>{companyInfo.tagline}</div>
-          <div style={{ fontSize: 11 }}>{companyInfo.shopLocation}</div>
-        </div>
-        <div className="flex justify-between flex-wrap gap-2 mt-2" style={{ fontSize: 10 }}>
-          <div>{companyInfo.poBox}<br />{companyInfo.cityCountry}</div>
-          <div>Email: <span style={{ textDecoration: 'underline' }}>{companyInfo.email}</span></div>
-          <div style={{ textAlign: 'right' }}>Tel: {companyInfo.phone}<br />{companyInfo.phone2}</div>
-        </div>
-        <div style={{ borderTop: '2px solid #000', margin: '8px 0' }} />
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
+        <label className="text-sm">Customer / organisation
+          <input value={customerName} onChange={e => setCustomerName(e.target.value)} list="quote-customer-suggestions" placeholder="Customer name" className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
+          <datalist id="quote-customer-suggestions">{customers.map(customer => <option key={customer.id} value={customer.name} />)}</datalist>
+        </label>
+        <label className="text-sm">Document number
+          <input inputMode="numeric" value={docNo} onChange={e => { setDocNo(e.target.value.replace(/[^0-9]/g, '').slice(0, 10)); setDocNoEdited(true); }} className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
+        </label>
+        <label className="text-sm">Subject
+          <input value={subject} onChange={e => setSubject(e.target.value)} placeholder="Optional subject" className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
+        </label>
+        <label className="text-sm">Reference
+          <input value={yourReference} onChange={e => setYourReference(e.target.value)} placeholder="Optional reference" className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
+        </label>
+        <label className="text-sm">Document date
+          <input type="date" value={documentDate} onChange={e => setDocumentDate(e.target.value)} className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
+        </label>
+        <label className="flex items-center gap-2 text-sm self-end pb-2">
+          <input type="checkbox" checked={taxExempt} onChange={e => setTaxExempt(e.target.checked)} /> Tax exempt
+        </label>
+      </div>
 
-        <div className="flex gap-3 flex-wrap">
-          <div style={{ flex: '1.3 1 260px', border: '1px solid #000', padding: 8 }}>
-            <div className="flex items-center gap-1" style={{ fontSize: 12 }}>
-              <span className="shrink-0">M/s:</span>
-              <input value={customerName} onChange={e => setCustomerName(e.target.value)} placeholder="Customer / organisation name *" style={lineInput} list="quote-customer-suggestions" />
+      <div className="rounded-lg p-3 mb-4" style={{ border: `1px solid ${t.border}` }}>
+        <div className="flex items-center justify-between mb-3"><strong className="text-sm">Quotation line items</strong><Btn t={t} variant="secondary" icon={Plus} onClick={addLine}>Add line</Btn></div>
+        <datalist id="quote-product-suggestions">{products.map(product => <option key={product.id} value={product.name}>{product.partNumber || product.sku}</option>)}</datalist>
+        <div className="space-y-2">
+          {items.map((item, idx) => (
+            <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+              <input type="number" min="0.01" step="any" value={item.qty} onChange={e => updateLine(idx, { qty: e.target.value })} aria-label={`Quantity ${idx + 1}`} className="col-span-2 px-2 py-2 rounded-md text-sm" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
+              <input list="quote-product-suggestions" value={item.description} onChange={e => { const value = e.target.value; const product = products.find(candidate => candidate.name === value) || findProductByCode(products, value); updateLine(idx, { description: product ? product.name : value, unitPrice: product ? product.sellPrice : item.unitPrice }); }} placeholder="Description / part number" aria-label={`Description ${idx + 1}`} className="col-span-6 px-2 py-2 rounded-md text-sm" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
+              <input type="number" min="0" step="any" value={item.unitPrice} onChange={e => updateLine(idx, { unitPrice: e.target.value })} aria-label={`Rate ${idx + 1}`} className="col-span-3 px-2 py-2 rounded-md text-sm text-right" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
+              <button type="button" onClick={() => removeLine(idx)} disabled={items.length === 1} aria-label={`Remove line ${idx + 1}`} className="col-span-1 flex justify-center disabled:opacity-30"><X size={16} /></button>
             </div>
-            <datalist id="quote-customer-suggestions">{customers.map(c => <option key={c.id} value={c.name} />)}</datalist>
-            <input value={subject} onChange={e => setSubject(e.target.value)} placeholder="Subject (optional)" style={{ ...lineInput, marginTop: 6 }} />
-            <input value={yourReference} onChange={e => setYourReference(e.target.value)} placeholder="Ref (optional)" style={{ ...lineInput, marginTop: 6 }} />
-          </div>
-          <div style={{ flex: '1 1 200px', border: '1px solid #000' }}>
-            <div style={{ background: '#000', color: '#fff', textAlign: 'center', padding: '4px 0', fontWeight: 700, fontSize: 12 }}>PROFORMA/INVOICE</div>
-            <div className="flex" style={{ borderTop: '1px solid #000' }}>
-              <div style={{ padding: '4px 8px', fontSize: 11, borderRight: '1px solid #000', width: 60 }}>No.</div>
-              <input inputMode="numeric" value={docNo} onChange={e => { setDocNo(e.target.value.replace(/[^0-9]/g, '').slice(0, 10)); setDocNoEdited(true); }} aria-label="Document number" style={{ ...lineInput, width: 110, padding: '4px 8px', fontSize: 11 }} />
-            </div>
-            <div className="flex" style={{ borderTop: '1px solid #000' }}>
-              <div style={{ padding: '4px 8px', fontSize: 11, borderRight: '1px solid #000', width: 60 }}>Date</div>
-              <div style={{ padding: '4px 8px', fontSize: 11, color: '#666' }}>{todayStr()}</div>
-            </div>
-            <div className="flex items-center" style={{ borderTop: '1px solid #000' }}>
-              <div style={{ padding: '4px 8px', fontSize: 11, borderRight: '1px solid #000', width: 60 }}>Expiry</div>
-              <input type="date" value={expiry} onChange={e => setExpiry(e.target.value)} style={{ border: 'none', outline: 'none', fontSize: 11, fontFamily: 'inherit', padding: '2px 8px', background: 'transparent' }} />
-            </div>
-          </div>
+          ))}
         </div>
+        <div className="text-right text-xs mt-3" style={{ color: t.textMuted }}>Subtotal: {fmt(subtotal)} · VAT: {fmt(tax)} · Total: {fmt(total)}</div>
+      </div>
 
-        <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 10, fontSize: 12 }}>
-          <thead>
-            <tr>
-              <th style={{ ...cell, fontWeight: 700, width: 56 }}>QTY</th>
-              <th style={{ ...cell, fontWeight: 700, textAlign: 'left' }}>PARTICULARS</th>
-              <th style={{ ...cell, fontWeight: 700, width: 100 }}>RATE</th>
-              <th style={{ ...cell, fontWeight: 700, width: 100 }}>AMOUNT</th>
-              <th style={{ ...cell, width: 28 }}></th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((line, idx) => (
-              <tr key={idx}>
-                <td style={cell}><input type="number" min="1" value={line.qty} onChange={e => updateLine(idx, { qty: e.target.value })} style={{ ...lineInput, textAlign: 'center', borderBottom: 'none' }} /></td>
-                <td style={{ ...cell, textAlign: 'left' }}>
-                  <input list="quote-product-suggestions" value={line.description}
-                    onChange={e => { const val = e.target.value; const p = products.find(pr => pr.name === val) || findProductByCode(products, val); updateLine(idx, { description: p ? p.name : val, unitPrice: p ? p.sellPrice : line.unitPrice }); }}
-                    placeholder="Type part number or name…" style={{ ...lineInput, borderBottom: 'none' }} />
-                </td>
-                <td style={cell}><input type="number" value={line.unitPrice} onChange={e => updateLine(idx, { unitPrice: e.target.value })} style={{ ...lineInput, textAlign: 'right', borderBottom: 'none' }} /></td>
-                <td style={{ ...cell, textAlign: 'right' }}>{fmt((Number(line.qty) || 0) * (Number(line.unitPrice) || 0))}</td>
-                <td style={cell}>{items.length > 1 && <button onClick={() => removeLine(idx)}><X size={13} style={{ color: '#c0392b' }} /></button>}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <datalist id="quote-product-suggestions">{products.map(p => <option key={p.id} value={p.name}>{p.partNumber || p.sku}</option>)}</datalist>
-        <button onClick={addLine} className="text-sm mt-2 flex items-center gap-1" style={{ color: '#2563eb' }}><Plus size={13} /> Add line item</button>
-
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, marginTop: 8 }}>
-          <tbody>
-            <tr><td style={{ ...cell, borderTop: 'none', textAlign: 'left' }}></td><td style={{ ...cell, borderTop: 'none', textAlign: 'right' }}>Sub Total</td><td style={{ ...cell, borderTop: 'none', textAlign: 'right' }}>{fmt(subtotal)}</td></tr>
-            <tr>
-              <td style={{ ...cell, borderTop: 'none', textAlign: 'left' }}>
-                <label className="flex items-center gap-1" style={{ fontSize: 11 }}><input type="checkbox" checked={taxExempt} onChange={e => setTaxExempt(e.target.checked)} /> Tax Exempt</label>
-              </td>
-              <td style={{ ...cell, borderTop: 'none', textAlign: 'right' }}>VAT {companyInfo.taxRate}%</td>
-              <td style={{ ...cell, borderTop: 'none', textAlign: 'right' }}>{fmt(tax)}</td>
-            </tr>
-            <tr><td style={{ ...cell, borderTop: 'none' }}></td><td style={{ ...cell, borderTop: 'none', textAlign: 'right', fontWeight: 700 }}>Total</td><td style={{ ...cell, borderTop: 'none', textAlign: 'right', fontWeight: 700 }}>{fmt(total)}</td></tr>
-          </tbody>
-        </table>
-        <div className="text-center" style={{ fontWeight: 700, marginTop: 10, fontSize: 12 }}>All accounts are due on demand</div>
+      <div className="mb-2 text-sm font-semibold">Live document preview — this is the same renderer used for print and PDF</div>
+      <div className="overflow-x-auto rounded-lg" style={{ background: '#fff', border: `1px solid ${t.border}` }}>
+        <div style={{ minWidth: 640, maxWidth: 794, margin: '0 auto' }}>
+          <ProformaDocument
+            companyInfo={companyInfo}
+            docTitle="PROFORMA/INVOICE"
+            docNo={docNo}
+            date={documentDate}
+            customerLines={[customerName, subject ? `Subject: ${subject}` : null, yourReference ? `Ref: ${yourReference}` : null].filter(Boolean)}
+            items={previewItems}
+            subtotal={subtotal}
+            vat={tax}
+            total={total}
+            footer="All accounts are due on demand"
+            printId="quotation-composer-preview"
+          />
+        </div>
       </div>
     </Modal>
   );
 }
 
-function QuotationPrintable({ quote, companyInfo }) {
+function QuotationPrintable({ quote, companyInfo, printId = 'print-area' }) {
   return (
-    <ProformaDocument
-      companyInfo={companyInfo}
-      docTitle="PROFORMA/INVOICE"
-      docNo={quote.docNo}
-      date={quote.date}
-      customerLines={[
-        quote.customerName,
-        quote.subject ? `Subject: ${quote.subject}` : null,
-        quote.yourReference ? `Ref: ${quote.yourReference}` : null,
-      ].filter(Boolean)}
-      items={quote.items.map(i => ({
-        qty: i.qty, particulars: i.description,
-        rate: i.unitPrice * (1 - i.discPct / 100), amount: i.qty * i.unitPrice * (1 - i.discPct / 100),
-      }))}
-      subtotal={quote.subtotal}
-      vat={quote.tax}
-      total={quote.total}
-      footer={`All accounts are due on demand. Quotation valid until ${quote.expiry}.`}
-    />
+    <div style={{ width: '100%', maxWidth: 794, margin: '0 auto' }}>
+      <ProformaDocument
+        companyInfo={companyInfo}
+        docTitle="PROFORMA/INVOICE"
+        docNo={quote.docNo}
+        date={quote.date}
+        customerLines={[
+          quote.customerName,
+          quote.subject ? `Subject: ${quote.subject}` : null,
+          quote.yourReference ? `Ref: ${quote.yourReference}` : null,
+        ].filter(Boolean)}
+        items={quote.items.map(i => ({
+          qty: i.qty, particulars: i.description,
+          rate: i.unitPrice * (1 - i.discPct / 100), amount: i.qty * i.unitPrice * (1 - i.discPct / 100),
+        }))}
+        subtotal={quote.subtotal}
+        vat={quote.tax}
+        total={quote.total}
+        footer="All accounts are due on demand"
+        printId={printId}
+      />
+    </div>
   );
 }
 
@@ -4667,7 +4719,7 @@ function WarehouseShop({ t, products, refetchProducts, refetchMovements, role, n
               <td className="px-4 py-2.5 text-xs">{m.userName}</td>
             </tr>
           ))}
-          {rows.length === 0 && <tr><td colSpan={7} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No stock movements recorded here yet.</td></tr>}
+          {rows.length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No stock movements recorded here yet.</td></tr>}
         </tbody>
       </table>
     </Card>
@@ -4797,7 +4849,7 @@ function WarehouseShop({ t, products, refetchProducts, refetchMovements, role, n
                     </tr>
                   );
                 })}
-                {products.filter(p => (p.shopQty > 0 || p.warehouseQty > 0) && match(p)).length === 0 && <tr><td colSpan={7} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No shop stock found.</td></tr>}
+                {products.filter(p => (p.shopQty > 0 || p.warehouseQty > 0) && match(p)).length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No shop stock found.</td></tr>}
               </tbody>
             </table>
           </Card>
@@ -4837,7 +4889,7 @@ function WarehouseShop({ t, products, refetchProducts, refetchMovements, role, n
                     </td>
                   </tr>
                 ))}
-                {transfers.filter(x => transferFilter === 'All' || x.status === transferFilter).length === 0 && <tr><td colSpan={7} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No transfers yet.</td></tr>}
+                {transfers.filter(x => transferFilter === 'All' || x.status === transferFilter).length === 0 && <tr><td colSpan={6} className="px-4 py-8 text-center text-sm" style={{ color: t.textFaint }}>No transfers yet.</td></tr>}
               </tbody>
             </table>
           </Card>
