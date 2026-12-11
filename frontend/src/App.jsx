@@ -1482,6 +1482,12 @@ export default function App() {
     if (toast) { const tm = setTimeout(() => setToast(null), 3200); return () => clearTimeout(tm); }
   }, [toast]);
 
+  // Keep every hook above the session/login early returns.
+  useEffect(() => {
+    if (!currentUser || currentUser.isOwner) return;
+    if (!effectiveRoleModules.includes(activeModule)) setActiveModule(effectiveRoleModules[0] || 'dashboard');
+  }, [currentUser?.id, currentUser?.isOwner, role, currentUser?.permissions, permissions, activeModule]);
+
   if (!sessionChecked) return null; // avoid a flash of the login screen while restoring a session
   if (!currentUser) return <LoginScreen t={t} onLogin={setCurrentUser} />;
 
@@ -1497,10 +1503,6 @@ export default function App() {
   };
 
   const visibleNav = NAV_ITEMS.filter(n => currentUser?.isOwner || effectiveRoleModules.includes(n.id));
-  useEffect(() => {
-    if (!currentUser || currentUser.isOwner) return;
-    if (!effectiveRoleModules.includes(activeModule)) setActiveModule(effectiveRoleModules[0] || 'dashboard');
-  }, [currentUser?.id, currentUser?.isOwner, role, currentUser?.permissions, permissions, activeModule]);
 
   const logout = () => {
     logAudit({ action: 'Logged out', module: 'Auth' });
