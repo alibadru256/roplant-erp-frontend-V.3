@@ -847,7 +847,11 @@ const cellStyle = { border: '1px solid #000', padding: '5px 8px', textAlign: 'ce
  * an auto-computed "Amount in words", and a signature line. Used for both quotations
  * and sale invoices — they're the same physical pad in real use.
  */
-function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, items, subtotal, vat, total, footer, printId = 'print-area' }) {
+function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, items, subtotal, vat, total, footer, printId = 'print-area', editor = null }) {
+  const editInput = (value, onChange, ariaLabel, extra = {}) => (
+    <input aria-label={ariaLabel} list={ariaLabel === 'Customer / organisation' ? 'quote-customer-suggestions' : (ariaLabel.startsWith('Description') ? 'quote-product-suggestions' : undefined)} value={value ?? ''} onChange={e => onChange?.(e.target.value)}
+      style={{ width: '100%', minWidth: 0, border: 0, outline: 'none', background: 'transparent', color: '#000', font: 'inherit', padding: 0, ...extra }} />
+  );
   return (
     <div id={printId} style={{ background: '#fff', color: '#000', padding: 56, fontFamily: "Georgia, 'Times New Roman', serif" }}>
       <div className="text-center">
@@ -871,22 +875,27 @@ function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, i
 
       <div className="flex gap-3 flex-wrap">
         <div style={{ flex: '1.3 1 260px', border: '1px solid #000', padding: 8, minHeight: 66, fontSize: 12 }}>
-          <div>M/s: {customerLines[0] || ''}</div>
-          {customerLines.slice(1).map((l, i) => <div key={i}>{l}</div>)}
+          <div>M/s: {editor ? editInput(editor.customerName, editor.setCustomerName, 'Customer / organisation') : (customerLines[0] || '')}</div>
+          {editor && <datalist id="quote-customer-suggestions">{editor.customers.map(customer => <option key={customer.id} value={customer.name} />)}</datalist>}
+          {editor ? <>
+            <div>Subject: {editInput(editor.subject, editor.setSubject, 'Subject')}</div>
+            <div>Ref: {editInput(editor.yourReference, editor.setYourReference, 'Reference')}</div>
+          </> : customerLines.slice(1).map((l, i) => <div key={i}>{l}</div>)}
         </div>
         <div style={{ flex: '1 1 200px', border: '1px solid #000' }}>
           <div style={{ background: '#000', color: '#fff', textAlign: 'center', padding: '4px 0', fontWeight: 700, fontSize: 13 }}>{docTitle}</div>
           <div className="flex" style={{ borderTop: '1px solid #000' }}>
             <div style={{ padding: '4px 8px', fontSize: 12, borderRight: '1px solid #000', width: 70 }}>No.</div>
-            <div style={{ padding: '4px 8px', fontSize: 12 }}>{docNo}</div>
+            <div style={{ padding: '4px 8px', fontSize: 12, flex: 1 }}>{editor ? editInput(editor.docNo, editor.setDocNo, 'Document number') : docNo}</div>
           </div>
           <div className="flex" style={{ borderTop: '1px solid #000' }}>
             <div style={{ padding: '4px 8px', fontSize: 12, borderRight: '1px solid #000', width: 70 }}>Date</div>
-            <div style={{ padding: '4px 8px', fontSize: 12 }}>{date}</div>
+            <div style={{ padding: '4px 8px', fontSize: 12, flex: 1 }}>{editor ? <input aria-label="Document date" type="date" value={editor.documentDate} onChange={e => editor.setDocumentDate(e.target.value)} style={{ width: '100%', border: 0, outline: 'none', background: 'transparent', color: '#000', font: 'inherit', padding: 0 }} /> : date}</div>
           </div>
         </div>
       </div>
 
+      {editor && <datalist id="quote-product-suggestions">{editor.products.map(product => <option key={product.id} value={product.name}>{product.partNumber || product.sku}</option>)}</datalist>}
       <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 10, fontSize: 12 }}>
         <thead>
           <tr>
@@ -899,15 +908,19 @@ function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, i
         <tbody>
           {items.map((it, idx) => (
             <tr key={idx}>
-              <td style={cellStyle}>{it.qty}</td>
-              <td style={{ ...cellStyle, textAlign: 'left' }}>{it.particulars}</td>
-              <td style={{ ...cellStyle, textAlign: 'right' }}>{fmt(it.rate)}</td>
-              <td style={{ ...cellStyle, textAlign: 'right' }}>{fmt(it.amount)}</td>
+              <td style={cellStyle}>{editor ? editInput(editor.items[idx]?.qty, v => editor.updateLine(idx, { qty: v }), `Quantity ${idx + 1}`, { textAlign: 'center' }) : it.qty}</td>
+              <td style={{ ...cellStyle, textAlign: 'left' }}>{editor ? editInput(editor.items[idx]?.description, v => editor.updateDescription(idx, v), `Description ${idx + 1}`) : it.particulars}</td>
+              <td style={{ ...cellStyle, textAlign: 'right' }}>{editor ? editInput(editor.items[idx]?.unitPrice, v => editor.updateLine(idx, { unitPrice: v }), `Rate ${idx + 1}`, { textAlign: 'right' }) : fmt(it.rate)}</td>
+              <td style={{ ...cellStyle, textAlign: 'right' }}>{fmt(it.amount)}{editor && <button type="button" aria-label={`Remove line ${idx + 1}`} onClick={() => editor.removeLine(idx)} style={{ marginLeft: 6, color: '#900' }}>×</button>}</td>
             </tr>
           ))}
           {items.length === 0 && <tr><td style={cellStyle} colSpan={4}>&nbsp;</td></tr>}
         </tbody>
       </table>
+      {editor && <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, padding: '5px 0' }}>
+        <button type="button" onClick={editor.addLine} style={{ border: '1px solid #777', padding: '3px 8px', borderRadius: 3 }}>+ Add line</button>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}><input type="checkbox" checked={editor.taxExempt} onChange={e => editor.setTaxExempt(e.target.checked)} /> Tax exempt</label>
+      </div>}
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
         <tbody>
           <tr>
@@ -1252,7 +1265,23 @@ function LoginScreen({ t, onLogin }) {
 
 /* ============================== APP ============================== */
 export default function App() {
-  const [theme, setTheme] = useState('dark');
+  // Keep the user's appearance choice across refreshes and new sessions.
+  // Light is the default for first-time users; invalid or unavailable storage is safe.
+  const [theme, setTheme] = useState(() => {
+    try {
+      const savedTheme = typeof localStorage !== 'undefined' ? localStorage.getItem('roplant_theme') : null;
+      return savedTheme === 'dark' || savedTheme === 'light' ? savedTheme : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  useEffect(() => {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('roplant_theme', theme);
+    } catch {
+      // Appearance still works for this session if browser storage is unavailable.
+    }
+  }, [theme]);
   const t = THEMES[theme];
   const [currentUser, setCurrentUser] = useState(null);
   const [sessionChecked, setSessionChecked] = useState(false);
@@ -3117,7 +3146,7 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
   const subtotal = items.reduce((sum, item) => sum + (Number(item.qty) || 0) * (Number(item.unitPrice) || 0), 0);
   const tax = taxExempt ? 0 : subtotal * (Number(companyInfo.taxRate) || 0) / 100;
   const total = subtotal + tax;
-  const previewItems = items.filter(item => item.description.trim()).map(item => ({
+  const previewItems = items.map(item => ({
     qty: Number(item.qty) || 0,
     particulars: item.description,
     rate: Number(item.unitPrice) || 0,
@@ -3144,45 +3173,6 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
         <Btn t={t} variant="secondary" onClick={onClose}>Cancel</Btn>
         <Btn t={t} variant="primary" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save Quotation'}</Btn>
       </>}>
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
-        <label className="text-sm">Customer / organisation
-          <input value={customerName} onChange={e => setCustomerName(e.target.value)} list="quote-customer-suggestions" placeholder="Customer name" className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
-          <datalist id="quote-customer-suggestions">{customers.map(customer => <option key={customer.id} value={customer.name} />)}</datalist>
-        </label>
-        <label className="text-sm">Document number
-          <input inputMode="numeric" value={docNo} onChange={e => { setDocNo(e.target.value.replace(/[^0-9]/g, '').slice(0, 10)); setDocNoEdited(true); }} className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
-        </label>
-        <label className="text-sm">Subject
-          <input value={subject} onChange={e => setSubject(e.target.value)} placeholder="Optional subject" className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
-        </label>
-        <label className="text-sm">Reference
-          <input value={yourReference} onChange={e => setYourReference(e.target.value)} placeholder="Optional reference" className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
-        </label>
-        <label className="text-sm">Document date
-          <input type="date" value={documentDate} onChange={e => setDocumentDate(e.target.value)} className="w-full mt-1 px-3 py-2 rounded-md" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
-        </label>
-        <label className="flex items-center gap-2 text-sm self-end pb-2">
-          <input type="checkbox" checked={taxExempt} onChange={e => setTaxExempt(e.target.checked)} /> Tax exempt
-        </label>
-      </div>
-
-      <div className="rounded-lg p-3 mb-4" style={{ border: `1px solid ${t.border}` }}>
-        <div className="flex items-center justify-between mb-3"><strong className="text-sm">Quotation line items</strong><Btn t={t} variant="secondary" icon={Plus} onClick={addLine}>Add line</Btn></div>
-        <datalist id="quote-product-suggestions">{products.map(product => <option key={product.id} value={product.name}>{product.partNumber || product.sku}</option>)}</datalist>
-        <div className="space-y-2">
-          {items.map((item, idx) => (
-            <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-              <input type="number" min="0.01" step="any" value={item.qty} onChange={e => updateLine(idx, { qty: e.target.value })} aria-label={`Quantity ${idx + 1}`} className="col-span-2 px-2 py-2 rounded-md text-sm" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
-              <input list="quote-product-suggestions" value={item.description} onChange={e => { const value = e.target.value; const product = products.find(candidate => candidate.name === value) || findProductByCode(products, value); updateLine(idx, { description: product ? product.name : value, unitPrice: product ? product.sellPrice : item.unitPrice }); }} placeholder="Description / part number" aria-label={`Description ${idx + 1}`} className="col-span-6 px-2 py-2 rounded-md text-sm" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
-              <input type="number" min="0" step="any" value={item.unitPrice} onChange={e => updateLine(idx, { unitPrice: e.target.value })} aria-label={`Rate ${idx + 1}`} className="col-span-3 px-2 py-2 rounded-md text-sm text-right" style={{ background: t.surfaceAlt, color: t.text, border: `1px solid ${t.border}` }} />
-              <button type="button" onClick={() => removeLine(idx)} disabled={items.length === 1} aria-label={`Remove line ${idx + 1}`} className="col-span-1 flex justify-center disabled:opacity-30"><X size={16} /></button>
-            </div>
-          ))}
-        </div>
-        <div className="text-right text-xs mt-3" style={{ color: t.textMuted }}>Subtotal: {fmt(subtotal)} · VAT: {fmt(tax)} · Total: {fmt(total)}</div>
-      </div>
-
-      <div className="mb-2 text-sm font-semibold">Live document preview — this is the same renderer used for print and PDF</div>
       <div className="overflow-x-auto rounded-lg" style={{ background: '#fff', border: `1px solid ${t.border}` }}>
         <div style={{ minWidth: 640, maxWidth: 794, margin: '0 auto' }}>
           <ProformaDocument
@@ -3197,6 +3187,10 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
             total={total}
             footer="All accounts are due on demand"
             printId="quotation-composer-preview"
+            editor={{ customers, products, customerName, setCustomerName, subject, setSubject, yourReference, setYourReference,
+              updateDescription: (idx, value) => { const product = products.find(candidate => candidate.name === value) || findProductByCode(products, value); updateLine(idx, { description: product ? product.name : value, ...(product ? { unitPrice: product.sellPrice } : {}) }); },
+              docNo, setDocNo: value => { setDocNo(String(value).replace(/[^0-9]/g, '').slice(0, 10)); setDocNoEdited(true); },
+              documentDate, setDocumentDate, items, updateLine, removeLine, addLine, taxExempt, setTaxExempt }}
           />
         </div>
       </div>
