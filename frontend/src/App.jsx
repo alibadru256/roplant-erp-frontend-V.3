@@ -157,6 +157,7 @@ function quotationFromApi(row) {
   return {
     id: row.id, docNo: row.doc_no, customerId: row.customer_id, customerName: row.customer_name,
     subject: row.subject || '', account: row.account || '', yourReference: row.your_reference || '',
+    signatoryName: row.signatory_name || '',
     taxExempt: row.tax_exempt,
     date: String(row.document_date || row.created_at || '').slice(0, 10),
     items: (row.items || []).map(i => ({ code: i.code, description: i.description, qty: i.qty, unitPrice: Number(i.unitPrice), discPct: Number(i.discPct || 0) })),
@@ -847,7 +848,7 @@ const cellStyle = { border: '1px solid #000', padding: '5px 8px', textAlign: 'ce
  * an auto-computed "Amount in words", and a signature line. Used for both quotations
  * and sale invoices — they're the same physical pad in real use.
  */
-function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, items, subtotal, vat, total, footer, printId = 'print-area', editor = null }) {
+function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, items, subtotal, vat, total, footer, signatoryName = '', showDefaultSignature = false, printId = 'print-area', editor = null }) {
   const editInput = (value, onChange, ariaLabel, extra = {}) => (
     <input aria-label={ariaLabel} list={ariaLabel === 'Customer / organisation' ? 'quote-customer-suggestions' : (ariaLabel.startsWith('Description') ? 'quote-product-suggestions' : undefined)} value={value ?? ''} onChange={e => onChange?.(e.target.value)}
       style={{ width: '100%', minWidth: 0, border: 0, outline: 'none', background: 'transparent', color: '#000', font: 'inherit', padding: 0, ...extra }} />
@@ -946,7 +947,24 @@ function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, i
 
       <div className="flex justify-end mt-8" style={{ fontSize: 12 }}>
         <div style={{ textAlign: 'right' }}>
-          <div>Signature: ______________________</div>
+          {showDefaultSignature ? (
+            <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'flex-end', gap: 4 }}>
+              <span>Signature:</span>
+              <div style={{ width: 118, height: 38, borderBottom: '1px solid #000', position: 'relative', display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}>
+                {!((editor?.signatoryName || signatoryName || '').trim()) && (
+                  <img src="/images/roplant-default-signature.png" alt="" style={{ position: 'absolute', width: 83, height: 51, objectFit: 'contain', objectPosition: 'bottom center', bottom: 1, left: '50%', transform: 'translateX(-50%)', pointerEvents: 'none' }} />
+                )}
+                {editor ? (
+                  <input aria-label="Signature name" value={editor.signatoryName || ''} onChange={e => editor.setSignatoryName(e.target.value)}
+                    style={{ position: 'relative', zIndex: 1, width: '100%', height: '100%', border: 0, outline: 'none', background: 'transparent', color: '#000', font: 'italic 13px Georgia, serif', textAlign: 'center', padding: '0 2px 2px' }} />
+                ) : signatoryName ? (
+                  <span style={{ position: 'relative', zIndex: 1, font: 'italic 13px Georgia, serif', paddingBottom: 2 }}>{signatoryName}</span>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <div>Signature: ______________________</div>
+          )}
           <div style={{ fontWeight: 700, marginTop: 4 }}>For: {companyInfo.name}</div>
         </div>
       </div>
@@ -2904,7 +2922,7 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
       const matched = customers.find(c => normText(c.name) === normText(q.customerName));
       const { quotation } = await api.createQuotation({
         customerId: matched?.id, customerName: q.customerName, subject: q.subject, docNo: q.docNo, account: q.account,
-        yourReference: q.yourReference, documentDate: q.documentDate, taxExempt: q.taxExempt, items: q.items,
+        yourReference: q.yourReference, signatoryName: q.signatoryName, documentDate: q.documentDate, taxExempt: q.taxExempt, items: q.items,
       });
       const mapped = quotationFromApi(quotation);
       if (refetchQuotations) refetchQuotations();
@@ -3016,7 +3034,7 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
       const matchedCustomer = customers.find(c => c.name.toLowerCase() === q.customerName.trim().toLowerCase());
       const { quotation } = await api.createQuotation({
         customerId: matchedCustomer?.id, customerName: q.customerName, subject: q.subject, docNo: q.docNo,
-        account: q.account, yourReference: q.yourReference, documentDate: q.documentDate, taxExempt: q.taxExempt,
+        account: q.account, yourReference: q.yourReference, signatoryName: q.signatoryName, documentDate: q.documentDate, taxExempt: q.taxExempt,
         items: q.items,
       });
       await refetchQuotations();
@@ -3136,6 +3154,7 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
   const [docNoEdited, setDocNoEdited] = useState(false);
   useEffect(() => { api.nextQuotationNumber().then(r => { if (!docNoEdited) setDocNo(String(r.nextNumber)); }).catch(() => {}); }, [docNoEdited]);
   const [yourReference, setYourReference] = useState('');
+  const [signatoryName, setSignatoryName] = useState('');
   const [documentDate, setDocumentDate] = useState(() => bizToday());
   const [taxExempt, setTaxExempt] = useState(false);
   const [items, setItems] = useState([{ description: '', qty: 1, unitPrice: 0 }]);
@@ -3161,7 +3180,7 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
     }
     onSave({
       customerName: customerName.trim(), subject, docNo: docNoEdited ? docNo.trim() : null,
-      yourReference, documentDate, taxExempt, account: 'N/A',
+      yourReference, signatoryName: signatoryName.trim(), documentDate, taxExempt, account: 'N/A',
       items: items.map(item => ({ code: 'TECH', description: item.description.trim(), qty: Number(item.qty), unitPrice: Number(item.unitPrice), discPct: 0 })),
       subtotal, tax, total,
     });
@@ -3186,9 +3205,10 @@ function QuotationComposer({ t, customers, products, companyInfo, nextDocNo, onC
             vat={tax}
             total={total}
             footer="All accounts are due on demand"
+            showDefaultSignature
             printId="quotation-composer-preview"
             editor={{ customers, products, customerName, setCustomerName, subject, setSubject, yourReference, setYourReference,
-              updateDescription: (idx, value) => { const product = products.find(candidate => candidate.name === value) || findProductByCode(products, value); updateLine(idx, { description: product ? product.name : value, ...(product ? { unitPrice: product.sellPrice } : {}) }); },
+              signatoryName, setSignatoryName, updateDescription: (idx, value) => { const product = products.find(candidate => candidate.name === value) || findProductByCode(products, value); updateLine(idx, { description: product ? product.name : value, ...(product ? { unitPrice: product.sellPrice } : {}) }); },
               docNo, setDocNo: value => { setDocNo(String(value).replace(/[^0-9]/g, '').slice(0, 10)); setDocNoEdited(true); },
               documentDate, setDocumentDate, items, updateLine, removeLine, addLine, taxExempt, setTaxExempt }}
           />
@@ -3219,6 +3239,8 @@ function QuotationPrintable({ quote, companyInfo, printId = 'print-area' }) {
         vat={quote.tax}
         total={quote.total}
         footer="All accounts are due on demand"
+        signatoryName={quote.signatoryName || ''}
+        showDefaultSignature
         printId={printId}
       />
     </div>
