@@ -755,6 +755,22 @@ function downloadPdf(filename, pdfDataProps) {
   URL.revokeObjectURL(url);
 }
 
+// Download the exact rendered document used by the on-screen preview and Print action.
+// This keeps invoice PDFs in sync with the visible letterhead and supports long invoices.
+async function downloadRenderedDocumentPdf(elementId, filename) {
+  const element = document.getElementById(elementId);
+  if (!element) throw new Error('The invoice preview is not available. Close and reopen it, then try again.');
+  const blob = await renderDocumentPdfBlob(element);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
 /* ---- Product photos -----------------------------------------------------------------------
  * Uploaded photos are NOT part of the product list any more (they were ~99% of its bytes and were
  * re-downloaded on every refresh). Each photo is fetched once from /products/:id/image?v=<version>
@@ -972,7 +988,7 @@ function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, i
   );
 }
 
-function InvoicePrintable({ sale, companyInfo, docTitle = 'INVOICE' }) {
+function InvoicePrintable({ sale, companyInfo, docTitle = 'INVOICE', printId = 'print-area' }) {
   return (
     <ProformaDocument
       companyInfo={companyInfo}
@@ -985,6 +1001,7 @@ function InvoicePrintable({ sale, companyInfo, docTitle = 'INVOICE' }) {
       vat={sale.tax}
       total={sale.total}
       footer={companyInfo.receiptFooter}
+      printId={printId}
     />
   );
 }
@@ -2524,15 +2541,10 @@ function POS({ t, products, setProducts, refetchProducts, refetchMovements, cust
       {receipt && (
         <Modal t={t} title="Sale Complete" onClose={() => setReceipt(null)} wide
           footer={<>
-            <Btn t={t} variant="secondary" icon={Download} onClick={() => downloadPdf(`${receipt.invoiceNo}.pdf`, {
-              companyInfo, docTitle: 'INVOICE', docNo: receipt.invoiceNo, date: receipt.date,
-              customerLines: [`M/s: ${receipt.customerName}`, `Payment: ${receipt.paymentMethod} (${receipt.status})`],
-              items: receipt.items.map(i => ({ qty: i.qty, particulars: `${i.name} (${i.sku})`, rate: i.price, amount: i.price * i.qty })),
-              subtotal: receipt.subtotal - receipt.discount, vat: receipt.tax, total: receipt.total, footer: companyInfo.receiptFooter,
-            })}>PDF</Btn>
+            <Btn t={t} variant="secondary" icon={Download} onClick={() => downloadRenderedDocumentPdf('receipt-invoice-print-area', `${receipt.invoiceNo}.pdf`).catch(err => notify(err.message, 'error'))}>PDF</Btn>
             <Btn t={t} variant="primary" icon={Printer} onClick={() => window.print()}>Print</Btn>
           </>}>
-          <InvoicePrintable sale={receipt} companyInfo={companyInfo} />
+          <InvoicePrintable sale={receipt} companyInfo={companyInfo} printId="receipt-invoice-print-area" />
         </Modal>
       )}
 
@@ -2900,6 +2912,31 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
       }
       return;
     }
+    if (messageType === 'invoice') {
+      if (!selectedSale) { notify('Select an invoice before sharing its PDF.', 'error'); return; }
+      try {
+        const c = await ensureCustomer();
+        const element = document.getElementById('whatsapp-invoice-print-area');
+        if (!element) throw new Error('The invoice document is not ready. Please select the invoice again.');
+        const blob = await renderDocumentPdfBlob(element);
+        const file = new File([blob], `Invoice-${selectedSale.invoiceNo}.pdf`, { type: 'application/pdf' });
+        if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [file] }))) {
+          await navigator.share({ files: [file], title: `Invoice ${selectedSale.invoiceNo}`, text: message });
+          logAudit({ action: `Shared invoice PDF ${selectedSale.invoiceNo} for ${c.name}`, module: 'WhatsApp' });
+          notify('Invoice PDF share sheet opened. Select WhatsApp and choose the customer chat.');
+        } else {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a'); a.href = url; a.download = `Invoice-${selectedSale.invoiceNo}.pdf`; a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 30000);
+          window.open(buildWhatsAppLink(phone, message), '_blank');
+          notify('Invoice PDF downloaded and WhatsApp opened. Attach the downloaded PDF in the chat, then send the message.');
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+        notify(`Could not share invoice PDF: ${err.message}`, 'error');
+      }
+      return;
+    }
     if (!message.trim()) { notify('Nothing to send yet.', 'error'); return; }
     try {
       const c = await ensureCustomer();
@@ -3006,14 +3043,15 @@ function WhatsAppModule({ t, customers, setCustomers, refetchCustomers, sales, p
           </div>
         </div>
 
-        <Btn t={t} variant="primary" icon={Send} onClick={send} disabled={!phone || (messageType === 'proforma' ? !proforma?.id : !message.trim())}>{messageType === 'proforma' ? 'Share proforma PDF' : 'Open in WhatsApp'}</Btn>
+        <Btn t={t} variant="primary" icon={Send} onClick={send} disabled={!phone || (messageType === 'proforma' ? !proforma?.id : messageType === 'invoice' ? !selectedSale : !message.trim())}>{messageType === 'proforma' ? 'Share proforma PDF' : messageType === 'invoice' ? 'Share invoice PDF' : 'Open in WhatsApp'}</Btn>
 
         <div className="text-xs p-3 rounded-md" style={{ background: t.warningSoft, color: t.warning }}>
-          Proformas are shared as PDF files using your device's share sheet. Select WhatsApp and the customer chat, then tap Send. If file sharing is unavailable, the PDF downloads and you attach it manually. Other message types open WhatsApp with text. Automatic sending without your confirmation requires WhatsApp Business API credentials.
+          Invoices and proformas are shared as PDF files using your device's share sheet. Select WhatsApp and the customer chat, then tap Send. If file sharing is unavailable, the PDF downloads and you attach it manually. Other message types open WhatsApp with text. Automatic sending without your confirmation requires WhatsApp Business API credentials.
         </div>
       </Card>
 
       {proforma && <div style={{ position: 'fixed', left: '-10000px', top: 0, width: '794px', background: '#fff' }} aria-hidden="true"><QuotationPrintable quote={proforma} companyInfo={companyInfo} printId="whatsapp-proforma-print-area" /></div>}
+      {selectedSale && <div style={{ position: 'fixed', left: '-10000px', top: 0, width: '794px', background: '#fff' }} aria-hidden="true"><InvoicePrintable sale={selectedSale} companyInfo={companyInfo} printId="whatsapp-invoice-print-area" /></div>}
       {composerOpen && <QuotationComposer t={t} customers={customers} products={products} companyInfo={companyInfo} nextDocNo={4255}
         initialCustomerName={customer?.name || customerText.trim()} onClose={() => setComposerOpen(false)} onSave={saveProforma} notify={notify} saving={savingQuote} />}
     </div>
@@ -3127,15 +3165,10 @@ function Documents({ t, sales, customers, products, quotations, refetchQuotation
       {viewInvoice && (
         <Modal t={t} title={`Invoice ${viewInvoice.invoiceNo}`} onClose={() => setViewInvoice(null)} wide
           footer={<>
-            <Btn t={t} variant="secondary" icon={Download} onClick={() => downloadPdf(`${viewInvoice.invoiceNo}.pdf`, {
-              companyInfo, docTitle: 'INVOICE', docNo: viewInvoice.invoiceNo, date: viewInvoice.date,
-              customerLines: [`M/s: ${viewInvoice.customerName}`, `Payment: ${viewInvoice.paymentMethod} (${viewInvoice.status})`],
-              items: viewInvoice.items.map(i => ({ qty: i.qty, particulars: `${i.name} (${i.sku})`, rate: i.price, amount: i.price * i.qty })),
-              subtotal: viewInvoice.subtotal - viewInvoice.discount, vat: viewInvoice.tax, total: viewInvoice.total, footer: companyInfo.receiptFooter,
-            })}>PDF</Btn>
+            <Btn t={t} variant="secondary" icon={Download} onClick={() => downloadRenderedDocumentPdf('view-invoice-print-area', `${viewInvoice.invoiceNo}.pdf`).catch(err => notify(err.message, 'error'))}>PDF</Btn>
             <Btn t={t} variant="primary" icon={Printer} onClick={() => window.print()}>Print</Btn>
           </>}>
-          <InvoicePrintable sale={viewInvoice} companyInfo={companyInfo} />
+          <InvoicePrintable sale={viewInvoice} companyInfo={companyInfo} printId="view-invoice-print-area" />
         </Modal>
       )}
     </div>
