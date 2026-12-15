@@ -966,16 +966,17 @@ function ProformaDocument({ companyInfo, docTitle, docNo, date, customerLines, i
           {showDefaultSignature ? (
             <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'flex-end', gap: 4 }}>
               <span>Signature:</span>
-              <div style={{ width: 118, height: 38, borderBottom: '1px solid #000', position: 'relative', display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}>
+              <div style={{ width: 118, height: 38, position: 'relative', display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}>
                 {!((editor?.signatoryName || signatoryName || '').trim()) && (
-                  <img src="/images/roplant-default-signature.png" alt="" style={{ position: 'absolute', width: 83, height: 51, objectFit: 'contain', objectPosition: 'bottom center', bottom: 1, left: '50%', transform: 'translateX(-50%)', pointerEvents: 'none' }} />
+                  <img src="/images/roplant-default-signature.png" alt="" style={{ position: 'absolute', width: 83, height: 51, objectFit: 'contain', objectPosition: 'bottom center', bottom: 5, left: '50%', transform: 'translateX(-50%)', pointerEvents: 'none' }} />
                 )}
                 {editor ? (
                   <input aria-label="Signature name" value={editor.signatoryName || ''} onChange={e => editor.setSignatoryName(e.target.value)}
-                    style={{ position: 'relative', zIndex: 1, width: '100%', height: '100%', border: 0, outline: 'none', background: 'transparent', color: '#000', font: 'italic 13px Georgia, serif', textAlign: 'center', padding: '0 2px 2px' }} />
+                    style={{ position: 'absolute', zIndex: 1, left: 0, bottom: 7, width: '100%', height: 18, border: 0, outline: 'none', background: 'transparent', color: '#000', font: 'italic 13px Georgia, serif', textAlign: 'center', padding: '0 2px' }} />
                 ) : signatoryName ? (
-                  <span style={{ position: 'relative', zIndex: 1, font: 'italic 13px Georgia, serif', paddingBottom: 2 }}>{signatoryName}</span>
+                  <span style={{ position: 'absolute', zIndex: 1, left: 0, bottom: 7, width: '100%', font: 'italic 13px Georgia, serif', textAlign: 'center' }}>{signatoryName}</span>
                 ) : null}
+                <div aria-hidden="true" style={{ position: 'absolute', left: 0, right: 0, bottom: 0, borderBottom: '1px solid #000' }} />
               </div>
             </div>
           ) : (
