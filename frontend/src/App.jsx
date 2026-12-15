@@ -711,36 +711,104 @@ function buildProformaPdfString({ companyInfo, docTitle, docNo, date, customerLi
 
 async function renderDocumentPdfBlob(element) {
   if (!element) throw new Error('Printable document is not available.');
-  const html2pdfModule = await import('html2pdf.js');
-  const html2pdf = html2pdfModule.default || html2pdfModule;
-  // The WhatsApp tab keeps its document mounted outside the viewport so it does not
-  // disturb the screen. html2canvas can clip such off-screen nodes, so render a temporary
-  // in-viewport clone. The clone is removed even if PDF generation fails.
-  let renderNode = element;
-  let temporaryHost = null;
-  if (element.id === 'whatsapp-proforma-print-area' || element.getBoundingClientRect().left < 0) {
-    temporaryHost = document.createElement('div');
-    temporaryHost.setAttribute('aria-hidden', 'true');
-    Object.assign(temporaryHost.style, {
-      position: 'fixed', left: '0', top: '0', width: '794px', background: '#fff',
-      zIndex: '2147483647', pointerEvents: 'none', overflow: 'visible',
-    });
-    renderNode = element.cloneNode(true);
-    renderNode.removeAttribute('id');
-    temporaryHost.appendChild(renderNode);
-    document.body.appendChild(temporaryHost);
+
+  // Export a stable snapshot of the exact document selected by the caller.
+  // This avoids html2canvas capturing a live/off-screen React tree in different
+  // layout states for Download and WhatsApp.
+  if (document.fonts?.ready) {
+    try { await document.fonts.ready; } catch { /* continue with browser fallback fonts */ }
   }
+
+  const sourceRect = element.getBoundingClientRect();
+  const renderWidth = Math.max(1, Math.ceil(sourceRect.width || element.scrollWidth || 794));
+  const renderNode = element.cloneNode(true);
+  renderNode.removeAttribute('id');
+
+  // cloneNode does not reliably preserve live form-control values.
+  const sourceControls = element.querySelectorAll('input, textarea, select');
+  const clonedControls = renderNode.querySelectorAll('input, textarea, select');
+  sourceControls.forEach((source, index) => {
+    const clone = clonedControls[index];
+    if (!clone) return;
+    if (source instanceof HTMLInputElement) {
+      clone.value = source.value;
+      clone.setAttribute('value', source.value);
+      if (source.type === 'checkbox' || source.type === 'radio') {
+        clone.checked = source.checked;
+        if (source.checked) clone.setAttribute('checked', '');
+        else clone.removeAttribute('checked');
+      }
+    } else if (source instanceof HTMLTextAreaElement) {
+      clone.value = source.value;
+      clone.textContent = source.value;
+    } else if (source instanceof HTMLSelectElement) {
+      clone.value = source.value;
+      Array.from(clone.options).forEach((option, optionIndex) => {
+        option.selected = !!source.options[optionIndex]?.selected;
+      });
+    }
+  });
+
+  // Copy canvas pixels if a document ever contains a canvas-based element.
+  const sourceCanvases = element.querySelectorAll('canvas');
+  const clonedCanvases = renderNode.querySelectorAll('canvas');
+  sourceCanvases.forEach((canvas, index) => {
+    const target = clonedCanvases[index];
+    if (!target) return;
+    target.width = canvas.width;
+    target.height = canvas.height;
+    try { target.getContext('2d')?.drawImage(canvas, 0, 0); } catch { /* tainted canvas: leave clone unchanged */ }
+  });
+
+  const temporaryHost = document.createElement('div');
+  temporaryHost.setAttribute('aria-hidden', 'true');
+  Object.assign(temporaryHost.style, {
+    position: 'fixed', left: '0', top: '0', width: `${renderWidth}px`,
+    background: '#fff', zIndex: '2147483647', pointerEvents: 'none',
+    overflow: 'visible', margin: '0', padding: '0',
+  });
+  Object.assign(renderNode.style, {
+    width: `${renderWidth}px`, maxWidth: 'none', boxSizing: 'border-box',
+    backgroundColor: '#fff',
+  });
+  temporaryHost.appendChild(renderNode);
+  document.body.appendChild(temporaryHost);
+
   try {
+    // Wait for cloned images to finish loading/decoding before rasterization.
+    const images = Array.from(renderNode.querySelectorAll('img'));
+    await Promise.all(images.map(async (img) => {
+      if (!img.complete) {
+        await new Promise(resolve => {
+          const finish = () => { clearTimeout(timeout); resolve(); };
+          const timeout = setTimeout(finish, 10000);
+          img.addEventListener('load', finish, { once: true });
+          img.addEventListener('error', finish, { once: true });
+        });
+      }
+      if (typeof img.decode === 'function') {
+        try { await img.decode(); } catch { /* retain browser's loaded image state */ }
+      }
+    }));
+
+    // Allow layout and computed styles to settle after the clone is mounted.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+    const html2pdfModule = await import('html2pdf.js');
+    const html2pdf = html2pdfModule.default || html2pdfModule;
     return await html2pdf().set({
       margin: 0,
       filename: 'roplant-document.pdf',
       image: { type: 'jpeg', quality: 0.98 },
-      html2canvas: { scale: 2, useCORS: true, backgroundColor: '#ffffff', logging: false, scrollX: 0, scrollY: 0 },
+      html2canvas: {
+        scale: 2, useCORS: true, backgroundColor: '#ffffff', logging: false,
+        scrollX: 0, scrollY: 0, windowWidth: renderWidth,
+      },
       jsPDF: { unit: 'mm', format: 'letter', orientation: 'portrait' },
       pagebreak: { mode: ['css', 'legacy'] },
     }).from(renderNode).outputPdf('blob');
   } finally {
-    if (temporaryHost) temporaryHost.remove();
+    temporaryHost.remove();
   }
 }
 
